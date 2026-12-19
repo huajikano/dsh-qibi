@@ -183,8 +183,10 @@ try{
     }
     const app=mount(panel.Workbench,{call,appearance:{open(){},name:'fixture'}})
     const editStatus=async value=>{
-      app.nodes(n=>n.type==='button'&&n.props['aria-haspopup']==='menu')[0].props.onClick({stopPropagation(){}})
-      await app.settle();app.button('edit').props.onClick();await app.settle()
+      app.nodes(n=>n.type==='button'&&n.props['aria-label']==='more')[0].props.onClick({stopPropagation(){}})
+      await app.settle()
+      app.nodes(n=>n.type==='button'&&n.props.role==='menuitem'&&Array.isArray(n.props.children)&&n.props.children.includes('edit'))[0].props.onClick()
+      await app.settle()
       app.nodes(n=>n.type==='select'&&n.props.value===saved.status)[0].props.onChange({target:{value}});app.sync()
       const dialog=app.nodes(n=>n.type===panel.Dialog&&n.props.title==='chapterSettings')[0]
       dialog.props.footer.props.children.find(n=>n?.type==='button'&&n.props.children==='save').props.onClick()

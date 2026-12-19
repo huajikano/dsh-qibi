@@ -50,6 +50,8 @@ const ORDER = [
   'continuity-entry-check.mjs',
   'continuity-jobs-check.mjs',
   'version-info-check.mjs',
+  'optimizations-check.mjs',
+  'v16-features-check.mjs',
   'render-check.mjs',
 ]
 

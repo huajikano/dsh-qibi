@@ -60,21 +60,38 @@ try{
     if(method==='updateNovel'){updateCount++;assert.equal(input.novelId,1);assert.equal(Object.hasOwn(input,'genre'),false);assert.equal(Object.hasOwn(input,'status'),false);return gate.promise}
     throw Error('Unexpected '+method)
   }
+  const openNovelSettings=async app=>{
+    app.nodes(n=>n.type==='button'&&n.props['aria-label']==='settingsMenu')[0].props.onClick()
+    await app.settle()
+    app.button('novelSettings').props.onClick()
+    app.sync()
+  }
+  const clickConfirm=(app,label)=>{
+    const dialog=app.nodes(n=>n.type===Dialog&&n.props.className==='qibi-confirm-dialog')[0]
+    assert.ok(dialog,'Expected in-app ConfirmDialog')
+    const btn=dialog.props.footer.props.children.find(n=>n?.type==='button'&&n.props.children===label)
+    assert.ok(btn,`Expected confirm button ${label}`)
+    btn.props.onClick()
+  }
   await check('修改取消需确认，必填错误在表单内，未知值保留',async()=>{
     const app=mount(Workbench,{call,t,appearance:{open:noop,name:'fixture'}})
     try{
-      await app.settle();app.button('novelSettings').props.onClick();app.sync()
+      await app.settle();await openNovelSettings(app)
       let fields=app.nodes(n=>n.type===NovelSettingsFields)[0]
       fields.props.onField('title','');app.sync();await app.nodes(n=>n.type===NovelSettingsFields)[0].props.onSubmit();await app.settle()
       assert.equal(app.nodes(n=>n.type===NovelSettingsFields)[0].props.error,'novelNameRequired');assert.equal(updateCount,0)
-      allowDiscard=false;app.nodes(n=>n.type===Dialog)[0].props.onClose();await app.settle();assert.equal(app.nodes(n=>n.type===NovelSettingsFields).length,1)
-      allowDiscard=true;app.nodes(n=>n.type===Dialog)[0].props.onClose();await app.settle();assert.equal(app.nodes(n=>n.type===NovelSettingsFields).length,0);assert.ok(confirmations>=2)
+      app.nodes(n=>n.type===Dialog)[0].props.onClose();await app.settle()
+      clickConfirm(app,'cancel');await app.settle()
+      assert.equal(app.nodes(n=>n.type===NovelSettingsFields).length,1)
+      app.nodes(n=>n.type===Dialog)[0].props.onClose();await app.settle()
+      clickConfirm(app,'confirmProceed');await app.settle()
+      assert.equal(app.nodes(n=>n.type===NovelSettingsFields).length,0)
     }finally{app.unmount()}
   })
   await check('保存期间锁定，双击只发一个请求；失败保留编辑可重试',async()=>{
     listReads=0;gate=deferred();const app=mount(Workbench,{call,t,appearance:{open:noop,name:'fixture'}})
     try{
-      await app.settle();app.button('novelSettings').props.onClick();app.sync();app.nodes(n=>n.type===NovelSettingsFields)[0].props.onField('intro','修改简介');app.sync()
+      await app.settle();await openNovelSettings(app);app.nodes(n=>n.type===NovelSettingsFields)[0].props.onField('intro','修改简介');app.sync()
       const fields=app.nodes(n=>n.type===NovelSettingsFields)[0];const a=fields.props.onSubmit();const b=fields.props.onSubmit();await app.settle();assert.equal(updateCount,1);assert.equal(app.nodes(n=>n.type===Dialog)[0].props.busy,true)
       app.nodes(n=>n.type===Dialog)[0].props.onClose();await app.settle();assert.equal(app.nodes(n=>n.type===NovelSettingsFields).length,1)
       gate.reject(Error('fixture save failed'));await a;await b;await app.settle();assert.equal(app.nodes(n=>n.type===NovelSettingsFields)[0].props.form.intro,'修改简介');assert.equal(app.nodes(n=>n.type===NovelSettingsFields)[0].props.error,'fixture save failed')
@@ -83,7 +100,7 @@ try{
   })
   await check('保存成功但列表刷新失败不会把已提交表单留下诱发重复保存',async()=>{
     listReads=0;rejectRefresh=true;gate=deferred();const app=mount(Workbench,{call,t,appearance:{open:noop,name:'fixture'}})
-    try{await app.settle();app.button('novelSettings').props.onClick();app.sync();app.nodes(n=>n.type===NovelSettingsFields)[0].props.onField('intro','再次修改');app.sync();const task=app.nodes(n=>n.type===NovelSettingsFields)[0].props.onSubmit();await app.settle();gate.resolve({novel:base});await task;await app.settle();assert.equal(app.nodes(n=>n.type===NovelSettingsFields).length,0)}finally{app.unmount();rejectRefresh=false}
+    try{await app.settle();await openNovelSettings(app);app.nodes(n=>n.type===NovelSettingsFields)[0].props.onField('intro','再次修改');app.sync();const task=app.nodes(n=>n.type===NovelSettingsFields)[0].props.onSubmit();await app.settle();gate.resolve({novel:base});await task;await app.settle();assert.equal(app.nodes(n=>n.type===NovelSettingsFields).length,0)}finally{app.unmount();rejectRefresh=false}
   })
   await check('作品弹窗的危险区标题参与Tab顺序，底部按钮仍可达', async()=>{
     let keydown, prevented=0

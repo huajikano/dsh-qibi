@@ -27,6 +27,19 @@ import OutlineTab from './OutlineWorkspace.jsx'
 import { novelForm, novelFormDirty, novelPayload } from './novel-settings.js'
 import { VERSION, BUILD } from './build-info.js'
 import { dailyDelta, dailyKey, resolveDailyBaseline } from './daily-words.js'
+import DiffView from './DiffView.jsx'
+import { computeLineDiff, countProseStats } from './diff.js'
+import { MOOD_OPTIONS, moodById, resolveGenreProfile } from './genre-profiles.js'
+import { convertQuotes, groupDiffHunks, mergeSelectedHunks } from './prose-tools.js'
+import { AnnotationsPanel, HealthPanel, ShareCardDialog, StudioTab } from './ExtrasViews.jsx'
+import {
+  IconPlus, IconClose, IconCheck, IconMore, IconSearch, IconLocate, IconSidebar,
+  IconPanelRight, IconSparkles, IconFormat, IconTrimLines, IconFocus, IconFocusExit,
+  IconUndo, IconRedo, IconChevronDown, IconChevronRight, IconEdit, IconTrash,
+  IconRefresh, IconFolder, IconSettings, IconBook, IconFileText, IconList,
+  IconUsers, IconCompass, IconHistory, IconDownload, IconWand, IconArrowUp, IconArrowDown,
+  IconLibrary, IconQuote, IconShare, IconPulse, IconNote,
+} from './icons.jsx'
 
 /** 面板 id：侧栏图标与中央面板必须用同一个。 */
 const PANEL_ID = 'qibi'
@@ -34,17 +47,37 @@ const PANEL_ID = 'qibi'
 /** 面板与宿主之间的路径：共享 /api 通道上的精确路由（相对文档根）。 */
 const API_PATH = 'api/qibi'
 
+const TAB_ICONS = {
+  body: IconFileText,
+  outline: IconList,
+  characters: IconUsers,
+  continuity: IconCompass,
+  studio: IconLibrary,
+  distill: IconWand,
+  search: IconSearch,
+  revisions: IconHistory,
+  export: IconDownload,
+}
+const AI_MODEL_KEY = 'qibi:ai-model:v1'
+const AI_DOCK_KEY = 'qibi:ai-docked'
+const SIDE_WIDTH_KEY = 'qibi:side-width'
+const SIDE_COLLAPSED_KEY = 'qibi:side-collapsed'
+const HINTS_OPEN_KEY = 'qibi:hints-open'
+const FIND_LIMIT = 5000
+
 /** 页签定义（顺序即显示顺序）。 */
 const TABS = [
   ['body', 'tabBody'],
   ['outline', 'tabOutline'],
   ['characters', 'tabCharacters'],
-  ['distill', 'tabDistill'],
   ['continuity', 'tabContinuity'],
+  ['studio', 'tabStudio'],
+  ['distill', 'tabDistill'],
   ['search', 'tabSearch'],
   ['revisions', 'tabRevisions'],
   ['export', 'tabExport'],
 ]
+const WRITE_TAB_KEYS = new Set(['body', 'outline', 'characters', 'continuity'])
 
 /** AI 抽屉的常用要求预设：点一下填入，不自动执行。 */
 const AI_PRESETS = ['aiPresetHook', 'aiPresetConflict', 'aiPresetPace', 'aiPresetForeshadow', 'aiPresetDialog']
@@ -140,7 +173,7 @@ async function streamAi(payload, onDelta, signal) {
   for (;;) {
     const { done, value } = await reader.read()
     if (done) break
-    buffer += decoder.decode(value, { stream: true })
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
     let split = buffer.indexOf('\n\n')
     while (split >= 0) {
       const raw = buffer.slice(0, split)
@@ -207,15 +240,19 @@ export function previewOnlyHistory(entry) {
   return Boolean(entry && (entry.previewOnly === true || (entry.mode === 'continue' && entry.forceRewrite === true && typeof entry.complete !== 'boolean')))
 }
 
-/** 面板内 AI 抽屉：模式、补充要求、流式预览与应用。 */
-function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, initialMode, writable, info, modelLoading = false, modelKey = '', onModelChange, hasOutline, t, notify, onApply, onClose }) {
+/** 面板内 AI 抽屉：模式、补充要求、流式预览、原文对比与应用。 */
+function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, initialMode, writable, info, modelLoading = false, modelKey = '', onModelChange, docked = false, onToggleDock, hasOutline, genreProfile = 'general', genrePresets = null, authorRules = '', t, notify, onApply, onClose }) {
   const [reasoningEffort, setReasoningEffort] = useState(() => validReasoningPreference(info, readJson(AI_REASONING_KEY, {})?.[info?.model]))
   const options = modelOptions(info)
   const selectedModelKey = modelKey || info?.model || ''
   const [mode, setMode] = useState('draft')
   const [extra, setExtra] = useState('')
+  const [refineText, setRefineText] = useState('')
   const [busy, setBusy] = useState(false)
   const [preview, setPreview] = useState('')
+  const [viewMode, setViewMode] = useState('preview')
+  const [compareDraftId, setCompareDraftId] = useState('')
+  const [selectedHunks, setSelectedHunks] = useState(() => new Set())
   const [error, setError] = useState('')
   const [complete, setComplete] = useState(false)
   const [truncated, setTruncated] = useState(false)
@@ -229,6 +266,35 @@ function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, in
   const modeInfo = modes.find(row => row.id === mode)
   const isSelectionMode = modeInfo?.group === 'selection'
   const isReportMode = modeInfo?.group === 'report'
+  const isLongRewrite = !isSelectionMode && !isReportMode && mode !== 'continue' && mode !== 'draft' && String(draft ?? '').length > 12000
+  const canDiff = Boolean(preview) && !isReportMode && (!isSelectionMode || Boolean(effectiveSelection))
+  const diffBefore = isSelectionMode && effectiveSelection ? effectiveSelection.text : draft
+  const diffAfter = !isSelectionMode && (forceRewrite ? false : modeInfo?.rewrite === false) && draft
+    ? `${draft}\n${preview}`
+    : preview
+  const diffOps = useMemo(() => (canDiff ? computeLineDiff(diffBefore, diffAfter) : []), [canDiff, diffBefore, diffAfter])
+  const diffHunks = useMemo(() => (canDiff ? groupDiffHunks(diffOps) : []), [canDiff, diffOps])
+  useEffect(() => {
+    setSelectedHunks(new Set(diffHunks.map(h => h.id)))
+  }, [diffHunks.length, preview, mode])
+  const toggleHunk = id => {
+    setSelectedHunks(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+  const applySelected = () => {
+    if (!diffHunks.length) {
+      onApply({ sourceNovelId: novelId, sourceChapterId: chapterId, mode, modeLabel: modeInfo?.label, text: preview, rewrite: forceRewrite ? true : modeInfo?.rewrite !== false, selection: isSelectionMode ? effectiveSelection : null })
+      return
+    }
+    const merged = mergeSelectedHunks(diffOps, selectedHunks)
+    onApply({ sourceNovelId: novelId, sourceChapterId: chapterId, mode, modeLabel: `${modeInfo?.label || mode}（局部采纳）`, text: merged, rewrite: true, selection: isSelectionMode ? effectiveSelection : null })
+  }
+  const compareTarget = compareDraftId ? history.find(item => item.id === compareDraftId) : null
+  const presetLabels = Array.isArray(genrePresets) && genrePresets.length ? genrePresets : AI_PRESETS.map(key => t(key))
   const reasoning = info?.reasoning
   const inheritedEffort = reasoning?.selectedEffort ?? reasoning?.defaultEffort
   const inheritedRow = reasoning?.efforts?.find(row => row.id === inheritedEffort)
@@ -279,9 +345,14 @@ function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, in
       notify('error', t('aiNeedSelection'))
       return
     }
+    if (isLongRewrite) {
+      setError(t('aiRewriteTooLong'))
+      return
+    }
     if (!isSelectionMode) setHistoryEntry(null)
     setBusy(true)
     setPreview('')
+    setCompareDraftId('')
     setError('')
     setComplete(false)
     setTruncated(false)
@@ -292,11 +363,16 @@ function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, in
       const result = await streamAi({
         ...aiReasoningRequest(info, reasoningEffort, selectedModelKey),
         mode,
+        genreProfile,
+        authorRules,
         novelId,
         chapterId,
         content: isSelectionMode ? effectiveSelection.text : draft,
         extra,
-      }, (_delta, full) => setPreview(full), controller.signal)
+      }, (_delta, full) => {
+        if (abortRef.current === controller) setPreview(full)
+      }, controller.signal)
+      if (abortRef.current !== controller) return
       setPreview(result.text)
       setComplete(result.complete === true)
       setTruncated(result.truncated === true)
@@ -314,11 +390,14 @@ function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, in
         }, historyScope))
       }
     } catch (cause) {
+      if (abortRef.current !== controller) return
       if (controller.signal.aborted) setError(t('aiCancelled'))
       else setError(causeText(cause))
     } finally {
-      setBusy(false)
-      abortRef.current = null
+      if (abortRef.current === controller) {
+        setBusy(false)
+        abortRef.current = null
+      }
     }
   }
 
@@ -341,11 +420,16 @@ function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, in
       const result = await streamAi({
         ...aiReasoningRequest(info, reasoningEffort, selectedModelKey),
         mode: 'continue',
+        genreProfile,
+        authorRules,
         novelId,
         chapterId,
         content: base,
         extra,
-      }, (_delta, full) => setPreview(join(full)), controller.signal)
+      }, (_delta, full) => {
+        if (abortRef.current === controller) setPreview(join(full))
+      }, controller.signal)
+      if (abortRef.current !== controller) return
       const merged = join(result.text)
       setPreview(merged)
       setComplete(result.complete === true)
@@ -365,11 +449,66 @@ function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, in
         }, historyScope))
       }
     } catch (cause) {
+      if (abortRef.current !== controller) return
       if (controller.signal.aborted) setError(t('aiCancelled'))
       else setError(causeText(cause))
     } finally {
-      setBusy(false)
-      abortRef.current = null
+      if (abortRef.current === controller) {
+        setBusy(false)
+        abortRef.current = null
+      }
+    }
+  }
+
+  const refine = async () => {
+    if (busy || modelLoading || historyPreviewOnly || !preview.trim() || !refineText.trim() || novelId == null) return
+    setBusy(true)
+    setError('')
+    const previousDraft = preview
+    const controller = new AbortController()
+    abortRef.current = controller
+    try {
+      const result = await streamAi({
+        ...aiReasoningRequest(info, reasoningEffort, selectedModelKey),
+        mode: 'refine',
+        genreProfile,
+        authorRules,
+        novelId,
+        chapterId,
+        content: '',
+        refineFrom: previousDraft,
+        extra: refineText.trim(),
+      }, (_delta, full) => {
+        if (abortRef.current === controller) setPreview(full)
+      }, controller.signal)
+      if (abortRef.current !== controller) return
+      setPreview(result.text)
+      setComplete(result.complete === true)
+      setTruncated(result.truncated === true)
+      setForceRewrite(!isSelectionMode)
+      setRefineText('')
+      if (chapterId != null && String(result.text ?? '').trim()) {
+        setHistory(saveAiDraft(chapterId, {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          mode,
+          label: `${modeInfo?.label ?? mode} · ${t('aiHistoryRefine')}`,
+          text: result.text,
+          at: Date.now(),
+          truncated: result.truncated === true,
+          complete: result.complete === true,
+          selection: isSelectionMode && effectiveSelection ? { chapterId, from: effectiveSelection.from, to: effectiveSelection.to, text: effectiveSelection.text } : null,
+          forceRewrite: !isSelectionMode,
+        }, historyScope))
+      }
+    } catch (cause) {
+      if (abortRef.current !== controller) return
+      if (controller.signal.aborted) setError(t('aiCancelled'))
+      else setError(causeText(cause))
+    } finally {
+      if (abortRef.current === controller) {
+        setBusy(false)
+        abortRef.current = null
+      }
     }
   }
 
@@ -385,17 +524,27 @@ function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, in
 
   return (
     <>
-    <div className="qibi-ai-overlay" onClick={onClose} />
+    <div className={`qibi-ai-overlay${docked ? ' docked' : ''}`} onClick={onClose} />
     <div
-      className="qibi-ai-drawer"
+      className={`qibi-ai-drawer${docked ? ' docked' : ''}`}
       role="dialog"
-      aria-modal="true"
+      aria-modal={docked ? 'false' : 'true'}
       aria-label={t('aiTitle')}
       onClick={event => event.stopPropagation()}
     >
       <div className="qibi-ai-head">
+        <IconSparkles size={14} />
         <strong>{t('aiTitle')}</strong>
         <span className="qibi-spacer" />
+        {onToggleDock && (
+          <button
+            type="button"
+            className="qibi-btn small ghost icon-only"
+            onClick={onToggleDock}
+            title={t(docked ? 'aiDockOff' : 'aiDockToggle')}
+            aria-label={t(docked ? 'aiDockOff' : 'aiDockToggle')}
+          ><IconPanelRight size={14} /></button>
+        )}
         <button type="button" className="qibi-btn small qibi-ai-close" onClick={onClose} title={t('close')} aria-label={t('close')}>{t('close')}</button>
       </div>
 
@@ -418,6 +567,13 @@ function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, in
 
       {chapterId != null && hasOutline === false && (
         <div className="qibi-ai-note">{t('aiNoOutline')}</div>
+      )}
+      {(genreProfile === 'freeform' || Boolean(String(authorRules ?? '').trim())) && (
+        <div className="qibi-ai-freeform-badge">
+          {genreProfile === 'freeform' ? '无模板 · 自由原创视角' : ''}
+          {genreProfile === 'freeform' && String(authorRules ?? '').trim() ? ' · ' : ''}
+          {String(authorRules ?? '').trim() ? '已优先加载本书创作公约' : ''}
+        </div>
       )}
 
       {isSelectionMode && effectiveSelection && (
@@ -449,26 +605,41 @@ function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, in
       </div>
 
       <Field label={t('aiExtra')}>
-        <textarea className="qibi-textarea" rows={2} value={extra} onChange={event => setExtra(event.target.value)} placeholder={t('aiExtraHint')} />
+        <textarea
+          className="qibi-textarea"
+          rows={2}
+          value={extra}
+          onChange={event => setExtra(event.target.value)}
+          placeholder={t('aiExtraHint')}
+          onKeyDown={event => {
+            if (event.isComposing || event.nativeEvent?.isComposing) return
+            if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+              event.preventDefault()
+              void generate()
+            }
+          }}
+        />
       </Field>
 
       <div className="qibi-presets">
-        {AI_PRESETS.map(key => (
+        {presetLabels.map((label, idx) => (
           <button
             type="button"
-            key={key}
+            key={`${label}-${idx}`}
             className="qibi-chip"
-            onClick={() => setExtra(previous => (previous ? `${previous}；${t(key)}` : t(key)))}
-          >{t(key)}</button>
+            onClick={() => setExtra(previous => (previous ? `${previous}；${label}` : label))}
+          >{label}</button>
         ))}
       </div>
 
+      {isLongRewrite && <div className="qibi-ai-note" role="alert">{t('aiRewriteTooLong')}</div>}
+
       <div className="qibi-actions">
-        <button type="button" className="qibi-btn small primary" disabled={busy || modelLoading || !info?.available || (isSelectionMode && !effectiveSelection)} onClick={() => void generate()}>
+        <button type="button" className="qibi-btn small primary" disabled={busy || modelLoading || !info?.available || isLongRewrite || (isSelectionMode && !effectiveSelection)} onClick={() => void generate()}>
           {busy ? t('aiGenerating') : t('aiGenerate')}
         </button>
         {busy && <button type="button" className="qibi-btn small" onClick={cancel}>{t('cancel')}</button>}
-        {preview && !busy && !complete && !historyPreviewOnly && (
+        {preview && !busy && !complete && !historyPreviewOnly && !isSelectionMode && !isReportMode && (
           <button type="button" className="qibi-btn small" disabled={modelLoading} onClick={() => void continueWriting()}>{t('aiContinue')}</button>
         )}
         {preview && !busy && (
@@ -478,7 +649,9 @@ function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, in
               ? (modeInfo?.saveAsOutline === false
                 ? null
                 : <button type="button" className="qibi-btn small" disabled={!writable || !complete || historyPreviewOnly} onClick={() => onApply({ sourceNovelId: novelId, sourceChapterId: chapterId, mode, modeLabel: modeInfo?.label, text: preview, report: true })}>{t('aiSaveOutline')}</button>)
-              : <button type="button" className="qibi-btn small primary" disabled={!writable || !complete || historyPreviewOnly || (isSelectionMode && !effectiveSelection) || (historyEntry && !modes.some(row => row.id === historyEntry.mode))} onClick={() => onApply({ sourceNovelId: novelId, sourceChapterId: chapterId, mode, modeLabel: modeInfo?.label, text: preview, rewrite: forceRewrite ? true : modeInfo?.rewrite !== false, selection: isSelectionMode ? effectiveSelection : null })}>{t('aiApply')}</button>}
+              : viewMode === 'diff' && canDiff && diffHunks.length > 0 && selectedHunks.size < diffHunks.length
+                ? <button type="button" className="qibi-btn small primary" disabled={!writable || !complete || historyPreviewOnly || (isSelectionMode && !effectiveSelection) || selectedHunks.size === 0} onClick={applySelected}>{t('aiApplySelected')} ({selectedHunks.size}/{diffHunks.length})</button>
+                : <button type="button" className="qibi-btn small primary" disabled={!writable || !complete || historyPreviewOnly || (isSelectionMode && !effectiveSelection) || (historyEntry && !modes.some(row => row.id === historyEntry.mode))} onClick={() => onApply({ sourceNovelId: novelId, sourceChapterId: chapterId, mode, modeLabel: modeInfo?.label, text: preview, rewrite: forceRewrite ? true : modeInfo?.rewrite !== false, selection: isSelectionMode ? effectiveSelection : null })}>{t('aiApply')}</button>}
           </>
         )}
         <span className="qibi-spacer" />
@@ -492,22 +665,70 @@ function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, in
       {error && <div className="qibi-error-text">{error}</div>}
 
       <div className="qibi-ai-preview">
+        {preview && (canDiff || history.length > 0) && (
+          <div className="qibi-row">
+            <div className="qibi-segmented" role="tablist" aria-label={t('diffCompare')}>
+              <button type="button" role="tab" aria-selected={viewMode === 'preview'} className={viewMode === 'preview' ? 'active' : ''} onClick={() => setViewMode('preview')}>{t('aiViewPreview')}</button>
+              {canDiff && <button type="button" role="tab" aria-selected={viewMode === 'diff'} className={viewMode === 'diff' ? 'active' : ''} onClick={() => setViewMode('diff')}>{t('aiViewDiff')}</button>}
+              {history.length > 0 && <button type="button" role="tab" aria-selected={viewMode === 'ab'} className={viewMode === 'ab' ? 'active' : ''} onClick={() => setViewMode('ab')}>{t('aiCompareDraft')}</button>}
+            </div>
+            {viewMode === 'ab' && history.length > 0 && (
+              <select className="qibi-select" aria-label={t('aiSelectCompare')} value={compareDraftId} onChange={e => setCompareDraftId(e.target.value)}>
+                <option value="">{t('aiSelectCompare')}</option>
+                {history.map(item => (
+                  <option key={item.id} value={item.id}>{item.label || item.mode} · {new Date(item.at).toLocaleTimeString()}</option>
+                ))}
+              </select>
+            )}
+            <span className="qibi-spacer" />
+            <span className="qibi-sub">{t('aiGenerateHint')}</span>
+          </div>
+        )}
         {preview
-          ? <pre className="qibi-pre">{preview}</pre>
+          ? (viewMode === 'diff' && canDiff
+            ? <DiffView before={diffBefore} after={diffAfter} t={t} selectable={!busy && !historyPreviewOnly && diffHunks.length > 0} selectedHunks={selectedHunks} onToggleHunk={toggleHunk} />
+            : viewMode === 'ab' && compareTarget
+              ? (
+                <div className="qibi-ab-compare">
+                  <div className="qibi-ab-col"><div className="qibi-sub">当前草稿</div><pre className="qibi-pre">{preview}</pre></div>
+                  <div className="qibi-ab-col"><div className="qibi-sub">{compareTarget.label || compareTarget.mode}</div><pre className="qibi-pre">{compareTarget.text}</pre></div>
+                </div>
+              )
+              : <pre className={`qibi-pre${isReportMode ? ' report' : ''}`}>{preview}</pre>)
           : <div className="qibi-sub">{busy ? t('aiWaiting') : t('aiPreviewHint')}</div>}
       </div>
 
+      {preview && !busy && !isReportMode && !historyPreviewOnly && (
+        <div className="qibi-ai-refine">
+          <input
+            className="qibi-input"
+            value={refineText}
+            onChange={e => setRefineText(e.target.value)}
+            placeholder={t('aiRefinePlaceholder')}
+            aria-label={t('aiRefineLabel')}
+            onKeyDown={e => {
+              if (e.isComposing || e.nativeEvent?.isComposing) return
+              if (e.key === 'Enter') { e.preventDefault(); void refine() }
+            }}
+          />
+          <button type="button" className="qibi-btn small" disabled={modelLoading || !info?.available || !refineText.trim()} onClick={() => void refine()}>
+            {t('aiRefineAction')}
+          </button>
+        </div>
+      )}
+
       {history.length > 0 && (
-        <div className="qibi-drafts">
-          <div className="qibi-row">
-            <span className="qibi-sub">{t('aiHistory')} · {history.length}</span>
+        <details className="qibi-drafts" open={!preview}>
+          <summary>
+            <IconChevronDown size={13} />
+            <span>{t('aiHistory')} · {history.length}</span>
             <span className="qibi-spacer" />
             <button
               type="button"
-              className="qibi-btn small"
-              onClick={() => { clearAiDrafts(chapterId, historyScope); setHistory([]) }}
+              className="qibi-btn small ghost"
+              onClick={event => { event.preventDefault(); event.stopPropagation(); clearAiDrafts(chapterId, historyScope); setHistory([]) }}
             >{t('aiHistoryClear')}</button>
-          </div>
+          </summary>
           {history.map(item => (
             <div className="qibi-draft" key={item.id}>
               <button
@@ -519,6 +740,7 @@ function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, in
                   if (modes.some(row => row.id === item.mode)) setMode(item.mode)
                   setHistoryEntry(item)
                   setPreview(item.text)
+                  setViewMode('preview')
                   setError('')
                   setComplete(item.complete !== false && item.truncated !== true)
                   setTruncated(item.truncated === true)
@@ -530,13 +752,13 @@ function AiDrawer({ call, novelId, chapterId, historyScope, draft, selection, in
               </button>
               <button
                 type="button"
-                className="qibi-btn small"
+                className="qibi-btn small ghost icon-only"
                 aria-label={t('delete')}
                 onClick={() => setHistory(removeAiDraft(chapterId, item.id, historyScope))}
-              >×</button>
+              ><IconClose size={13} /></button>
             </div>
           ))}
-        </div>
+        </details>
       )}
     </div>
     </>
@@ -645,7 +867,7 @@ export function clearAiDrafts(chapterId, scope) {
   if (chapterId == null) return
   const store = loadDraftStore()
   delete store[draftBucket(chapterId, scope)]
-  delete store[String(chapterId)]
+  if (!scope) delete store[String(chapterId)]
   writeJson(AI_DRAFTS_KEY, store)
 }
 
@@ -852,29 +1074,181 @@ function LoadError({ message, onRetry, t }) {
   )
 }
 
+/** 应用内主题化确认弹窗，替代系统原生 window.confirm。 */
+function useConfirm(t) {
+  const [request, setRequest] = useState(null)
+  const resolverRef = useRef(null)
+  const settle = useCallback(result => {
+    const resolve = resolverRef.current
+    resolverRef.current = null
+    setRequest(null)
+    resolve?.(result)
+  }, [])
+  const ask = useCallback((message, options = {}) => new Promise(resolve => {
+    resolverRef.current?.(false)
+    resolverRef.current = resolve
+    setRequest({
+      message: String(message ?? ''),
+      title: options.title ?? t('panel'),
+      confirmLabel: options.confirmLabel ?? t(options.danger ? 'confirmDanger' : 'confirmProceed'),
+      danger: options.danger === true,
+    })
+  }), [t])
+  useEffect(() => () => { resolverRef.current?.(false); resolverRef.current = null }, [])
+  const confirmNode = request ? (
+    <Dialog
+      title={request.title}
+      className="qibi-confirm-dialog"
+      onClose={() => settle(false)}
+      footer={(
+        <>
+          <span className="qibi-spacer" />
+          <button type="button" className="qibi-btn" onClick={() => settle(false)}>{t('cancel')}</button>
+          <button type="button" className={`qibi-btn ${request.danger ? 'danger' : 'primary'}`} onClick={() => settle(true)}>{request.confirmLabel}</button>
+        </>
+      )}
+    >
+      <p className="qibi-confirm-message">{request.message}</p>
+    </Dialog>
+  ) : null
+  return { confirm: ask, confirmNode }
+}
+
+/** 安全地高亮搜索结果中的关键词（纯 React 元素，无 innerHTML）。 */
+function highlightText(text, query) {
+  const source = String(text ?? '')
+  const needle = String(query ?? '').trim()
+  if (!needle) return source
+  const lower = source.toLowerCase()
+  const target = needle.toLowerCase()
+  const parts = []
+  let from = 0
+  let hit = lower.indexOf(target, from)
+  let key = 0
+  while (hit >= 0 && key < 40) {
+    if (hit > from) parts.push(source.slice(from, hit))
+    parts.push(<mark key={key} className="qibi-mark">{source.slice(hit, hit + needle.length)}</mark>)
+    key += 1
+    from = hit + needle.length
+    hit = lower.indexOf(target, from)
+  }
+  if (from < source.length) parts.push(source.slice(from))
+  return parts.length ? parts : source
+}
+
+/** 使用隐藏镜像层精确计算 textarea 中任意字符偏移对应的纵坐标并平滑滚至视口中央。 */
+function scrollTextareaToIndex(textarea, index) {
+  if (!textarea || typeof document === 'undefined' || typeof window === 'undefined') return
+  const text = textarea.value ?? ''
+  const pos = Math.max(0, Math.min(index, text.length))
+  try {
+    const style = window.getComputedStyle(textarea)
+    const mirror = document.createElement('div')
+    const props = [
+      'boxSizing', 'width', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+      'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+      'fontFamily', 'fontSize', 'fontStyle', 'fontWeight', 'lineHeight', 'letterSpacing',
+      'wordSpacing', 'textIndent', 'whiteSpace', 'overflowWrap', 'wordBreak', 'tabSize',
+    ]
+    for (const prop of props) mirror.style[prop] = style[prop]
+    mirror.style.position = 'absolute'
+    mirror.style.visibility = 'hidden'
+    mirror.style.pointerEvents = 'none'
+    mirror.style.top = '-9999px'
+    mirror.style.left = '-9999px'
+    mirror.style.height = 'auto'
+    mirror.style.overflow = 'hidden'
+    mirror.style.whiteSpace = 'pre-wrap'
+    mirror.style.width = `${textarea.clientWidth}px`
+    const before = document.createTextNode(text.slice(0, pos))
+    const marker = document.createElement('span')
+    marker.textContent = text.slice(pos, pos + 1) || '\u200b'
+    mirror.appendChild(before)
+    mirror.appendChild(marker)
+    document.body.appendChild(mirror)
+    const top = marker.offsetTop
+    mirror.remove()
+    textarea.scrollTop = Math.max(0, top - textarea.clientHeight * 0.42)
+  } catch {
+    textarea.scrollTop = Math.max(0, (text.length ? pos / text.length : 0) * textarea.scrollHeight - textarea.clientHeight / 2)
+  }
+}
+
+function chapterDotClass(status) {
+  const value = String(status ?? '')
+  if (value === '已发布') return 'published'
+  if (/修订|修改|润色|审校|待审/.test(value)) return 'revising'
+  return ''
+}
+
+function groupChaptersByVolume(chapters, ungroupedLabel) {
+  const hasAnyVolume = chapters.some(row => row.volumeId != null)
+  if (!hasAnyVolume) return null
+  const groups = []
+  const byKey = new Map()
+  for (const row of chapters) {
+    const key = row.volumeId == null ? 'ungrouped' : `vol:${row.volumeId}`
+    let group = byKey.get(key)
+    if (!group) {
+      group = {
+        key,
+        label: row.volumeId == null ? ungroupedLabel : (row.volumeTitle || `#${row.volumeId}`),
+        chapters: [],
+        words: 0,
+      }
+      byKey.set(key, group)
+      groups.push(group)
+    }
+    group.chapters.push(row)
+    group.words += Number(row.wordCount ?? 0)
+  }
+  return groups
+}
+
 /** 人物：设定卡 + 动态账本。 */
-function CharactersTab({ call, novelId, chapterId, writable, active, notify, t, guard, modelKey, onModelChange }) {
+function CharactersTab({ call, novelId, chapterId, writable, active, notify, t, guard, modelKey, onModelChange, onDirtyChange, onCharactersChanged, genreProfile, onJumpChapter }) {
+  const { confirm, confirmNode } = useConfirm(t)
   const [characters, setCharacters] = useState(null)
   const [aiAction, setAiAction] = useState(null)
   const [dialog, setDialog] = useState(null)
   const [error, setError] = useState(null)
+  const [appearancesMap, setAppearancesMap] = useState({})
+  const stateLoadSeq = useRef(0)
+  useEffect(() => { onDirtyChange?.(Boolean(dialog)) }, [dialog, onDirtyChange])
+  useEffect(() => () => { onDirtyChange?.(false) }, [onDirtyChange])
+  const toggleAppearances = async row => {
+    if (appearancesMap[row.id] && !appearancesMap[row.id].loading) {
+      setAppearancesMap(prev => { const next = { ...prev }; delete next[row.id]; return next })
+      return
+    }
+    setAppearancesMap(prev => ({ ...prev, [row.id]: { loading: true, items: [] } }))
+    try {
+      const res = await call('characterAppearances', { novelId, characterId: row.id })
+      setAppearancesMap(prev => ({ ...prev, [row.id]: { loading: false, items: res.appearances ?? [] } }))
+    } catch (cause) {
+      notify('error', causeText(cause))
+      setAppearancesMap(prev => { const next = { ...prev }; delete next[row.id]; return next })
+    }
+  }
 
   const load = useCallback(async () => {
     if (novelId === null) return
     try {
       const result = await call('characters', { novelId })
       setCharacters(result.characters)
+      onCharactersChanged?.(result.characters ?? [])
       setError(null)
     } catch (cause) {
       setError(causeText(cause))
     }
-  }, [call, novelId])
+  }, [call, novelId, onCharactersChanged])
 
   useEffect(() => {
     setCharacters(null)
     setAiAction(null)
     setDialog(null)
     setError(null)
+    setAppearancesMap({})
   }, [novelId])
 
   useEffect(() => { if (!active) setAiAction(null) }, [active])
@@ -893,13 +1267,16 @@ function CharactersTab({ call, novelId, chapterId, writable, active, notify, t, 
   }
 
   const openEdit = async row => {
+    const seq = ++stateLoadSeq.current
     setDialog({ id: row.id, token: row.token ?? null, stateToken: null, form: { ...emptyCharacter(), ...pick(row) }, state: emptyCharacterState(), stateExists: false, loadingState: true, stateLoadError: false, busy: false })
     try {
       const state = await call('characterState', { characterId: row.id })
+      if (seq !== stateLoadSeq.current) return
       setDialog(current => (current && current.id === row.id
         ? { ...current, state: stateToForm(state), stateToken: state.token ?? null, stateExists: state.exists === true, loadingState: false, stateLoadError: false }
         : current))
     } catch (cause) {
+      if (seq !== stateLoadSeq.current) return
       notify('error', causeText(cause))
       setDialog(current => (current?.id === row.id ? { ...current, loadingState: false, stateLoadError: true } : current))
     }
@@ -938,7 +1315,7 @@ function CharactersTab({ call, novelId, chapterId, writable, active, notify, t, 
   }
 
   const remove = async row => {
-    if (!window.confirm(t('confirmDeleteCharacter'))) return
+    if (!(await confirm(t('confirmDeleteCharacter'), { danger: true }))) return
     try {
       await call('deleteCharacter', { characterId: row.id })
       await load()
@@ -971,21 +1348,44 @@ function CharactersTab({ call, novelId, chapterId, writable, active, notify, t, 
           )}
         </div>
       )}
-      {!error && (characters ?? []).map(row => (
-        <div className="qibi-card" key={row.id}>
-          <div className="qibi-row">
-            <h4>{row.name}{row.role ? ` · ${row.role}` : ''}</h4>
-            {row.alias && <span className="qibi-tag">{row.alias}</span>}
-            <span className="qibi-spacer" />
-            <button type="button" className="qibi-btn small" disabled={!writable} onClick={() => void openEdit(row)}>{t('edit')}</button>
-            <button type="button" className="qibi-btn small danger" disabled={!writable} onClick={() => void remove(row)}>{t('delete')}</button>
+      {!error && (characters ?? []).map(row => {
+        const appInfo = appearancesMap[row.id]
+        return (
+          <div className="qibi-card" key={row.id}>
+            <div className="qibi-row">
+              <h4>{row.name}{row.role ? ` · ${row.role}` : ''}</h4>
+              {row.alias && <span className="qibi-tag">{row.alias}</span>}
+              <span className="qibi-spacer" />
+              <button type="button" className="qibi-btn small ghost" onClick={() => void toggleAppearances(row)}>{t('characterAppearances')}</button>
+              <button type="button" className="qibi-btn small" disabled={!writable} onClick={() => void openEdit(row)}>{t('edit')}</button>
+              <button type="button" className="qibi-btn small danger" disabled={!writable} onClick={() => void remove(row)}>{t('delete')}</button>
+            </div>
+            {[row.gender, row.age].filter(Boolean).length > 0 && <p>{[row.gender, row.age].filter(Boolean).join(' · ')}</p>}
+            {row.personality && <p>{t('characterPersonality')}：{row.personality}</p>}
+            {row.background && <p>{t('characterBackground')}：{row.background}</p>}
+            {(row.location || row.realm) && <p>{genreProfile?.stateLabels?.realm || t('stateSection')}：{[row.location, row.realm].filter(Boolean).join(' · ')}</p>}
+            {appInfo && (
+              <div className="qibi-appearances-row">
+                {appInfo.loading
+                  ? <span className="qibi-sub">{t('loading')}</span>
+                  : appInfo.items.length === 0
+                    ? <span className="qibi-sub">{t('characterAppearancesNone')}</span>
+                    : appInfo.items.map(hit => (
+                      <button
+                        key={hit.chapterId}
+                        type="button"
+                        className="qibi-chip"
+                        onClick={() => onJumpChapter?.(hit.chapterId)}
+                        title={`第 ${hit.ordinal} 章《${hit.title}》出现 ${hit.count} 次`}
+                      >
+                        第{hit.ordinal}章 ×{hit.count}
+                      </button>
+                    ))}
+              </div>
+            )}
           </div>
-          {[row.gender, row.age].filter(Boolean).length > 0 && <p>{[row.gender, row.age].filter(Boolean).join(' · ')}</p>}
-          {row.personality && <p>{t('characterPersonality')}：{row.personality}</p>}
-          {row.background && <p>{t('characterBackground')}：{row.background}</p>}
-          {(row.location || row.realm) && <p>{t('stateSection')}：{[row.location, row.realm].filter(Boolean).join(' · ')}</p>}
-        </div>
-      ))}
+        )
+      })}
 
       {aiAction && (
         <CharacterAiDialog
@@ -995,6 +1395,7 @@ function CharactersTab({ call, novelId, chapterId, writable, active, notify, t, 
           onClose={() => setAiAction(null)}
           onImported={async result => {
             setCharacters(result.characters)
+            onCharactersChanged?.(result.characters ?? [])
             notify('info', `${t('characterAiCreated')} ${result.created} · ${t('characterAiSkipped')} ${result.skipped}`)
           }}
         />
@@ -1039,10 +1440,11 @@ function CharactersTab({ call, novelId, chapterId, writable, active, notify, t, 
             {dialog.loadingState
               ? <div className="qibi-sub">{t('loading')}</div>
               : STATE_FIELDS.map(key => (
-                <Field key={key} label={t(`state${key[0].toUpperCase()}${key.slice(1)}`)}>
+                <Field key={key} label={genreProfile?.stateLabels?.[key] || t(`state${key[0].toUpperCase()}${key.slice(1)}`)}>
                   <textarea
                     className="qibi-textarea"
                     rows={2}
+                    placeholder={genreProfile?.statePlaceholders?.[key] || ''}
                     value={dialog.state[key]}
                     onChange={event => setStateField(key, event.target.value)}
                   />
@@ -1051,12 +1453,14 @@ function CharactersTab({ call, novelId, chapterId, writable, active, notify, t, 
           </div>
         </Dialog>
       )}
+      {confirmNode}
     </div>
   )
 }
 
 /** 蒸馏作者：素材、DSH Agent 生成、版本与绑定。 */
 function DistillTab({ call, novelId, writable, active, notify, t }) {
+  const { confirm, confirmNode } = useConfirm(t)
   const [authors, setAuthors] = useState(null)
   const [authorsError, setAuthorsError] = useState('')
   const [authorId, setAuthorId] = useState(null)
@@ -1155,7 +1559,7 @@ function DistillTab({ call, novelId, writable, active, notify, t }) {
   }
 
   const deleteAuthor = async () => {
-    if (!detail || busy || !window.confirm(t('confirmDeleteDistillAuthor'))) return
+    if (!detail || busy || !(await confirm(t('confirmDeleteDistillAuthor'), { danger: true }))) return
     setBusy(true)
     try {
       await call('deleteDistilledAuthor', { authorId: detail.id })
@@ -1180,21 +1584,22 @@ function DistillTab({ call, novelId, writable, active, notify, t }) {
           notify('error', `${file.name}: ${t('distillEmptyFile')}`)
           continue
         }
-        const format = (file.name.split('.').pop() || 'txt').toLowerCase()
+        const dot = file.name.lastIndexOf('.')
+        const format = dot > 0 && dot < file.name.length - 1 ? file.name.slice(dot + 1).toLowerCase() : 'txt'
         setUploading({ filename: file.name, percent: 0 })
         const init = await call('initDistilledSource', { authorId, filename: file.name, format, sizeBytes: file.size })
-        const bytes = new Uint8Array(await file.arrayBuffer())
         const chunkSize = 512 * 1024
         let offset = 0
-        while (offset < bytes.length) {
-          const end = Math.min(bytes.length, offset + chunkSize)
+        while (offset < file.size) {
+          const end = Math.min(file.size, offset + chunkSize)
+          const slice = new Uint8Array(await file.slice(offset, end).arrayBuffer())
           await call('appendDistilledSource', {
             sourceId: init.sourceId,
             offset,
-            base64: bytesToBase64(bytes.subarray(offset, end)),
+            base64: bytesToBase64(slice),
           })
           offset = end
-          setUploading({ filename: file.name, percent: Math.round((offset / bytes.length) * 100) })
+          setUploading({ filename: file.name, percent: Math.round((offset / file.size) * 100) })
         }
         await call('completeDistilledSource', { sourceId: init.sourceId })
         setUploading(null)
@@ -1235,7 +1640,7 @@ function DistillTab({ call, novelId, writable, active, notify, t }) {
   }
 
   const deleteSource = async source => {
-    if (busy || !window.confirm(t('confirmDeleteDistillSource'))) return
+    if (busy || !(await confirm(t('confirmDeleteDistillSource'), { danger: true }))) return
     setBusy(true)
     try {
       await call('deleteDistilledSource', { sourceId: source.id })
@@ -1265,7 +1670,7 @@ function DistillTab({ call, novelId, writable, active, notify, t }) {
   }
 
   const rollback = async version => {
-    if (!detail || busy || !window.confirm(t('confirmRollbackVersion'))) return
+    if (!detail || busy || !(await confirm(t('confirmRollbackVersion')))) return
     setBusy(true)
     try {
       await call('rollbackDistilledVersion', { authorId: detail.id, versionId: version.id })
@@ -1506,12 +1911,14 @@ function DistillTab({ call, novelId, writable, active, notify, t }) {
           </>
         )}
       </div>
+      {confirmNode}
     </div>
   )
 }
 
 /** 连续性：分卷 / 章节摘要 / 写作状态。 */
-function ContinuityTab({ call, novelId, chapterId, writable, active, notify, t, chapter, chapterDirty = false, organizer }) {
+function ContinuityTab({ call, novelId, chapterId, writable, active, notify, t, chapter, chapterDirty = false, organizer, onDirtyChange }) {
+  const { confirm, confirmNode } = useConfirm(t)
   const refreshVersion = organizer?.refreshVersion ?? 0
   const summaryEdited = useRef(false)
   const writerEdited = useRef(false)
@@ -1529,6 +1936,9 @@ function ContinuityTab({ call, novelId, chapterId, writable, active, notify, t, 
   const [loadingWriter, setLoadingWriter] = useState(false)
   const [summaryError, setSummaryError] = useState('')
   const [writerError, setWriterError] = useState('')
+  const reportDirty = () => onDirtyChange?.(Boolean(summaryEdited.current || writerEdited.current || volumeForm))
+  useEffect(() => { reportDirty() }, [volumeForm])
+  useEffect(() => () => { onDirtyChange?.(false) }, [onDirtyChange])
   const summarySeq = useRef(0)
   const writerSeq = useRef(0)
   const volumeSeq = useRef(0)
@@ -1739,17 +2149,17 @@ function ContinuityTab({ call, novelId, chapterId, writable, active, notify, t, 
         : (
           <fieldset className="qibi-form-lock" disabled={busy || !writable || loadingSummary || Boolean(summaryError) || loadedSummaryFor.current !== chapterId}><div className="qibi-form">
             <Field label={t('summaryText')}>
-              <textarea className="qibi-textarea" rows={3} value={summaryForm.summary} onChange={event => { if (!writable || busy) return; summaryEdited.current = true; setSummaryForm(current => ({ ...current, summary: event.target.value })) }} />
+              <textarea className="qibi-textarea" rows={3} value={summaryForm.summary} onChange={event => { if (!writable || busy) return; summaryEdited.current = true; reportDirty(); setSummaryForm(current => ({ ...current, summary: event.target.value })) }} />
             </Field>
             <Field label={t('keyEvents')}>
-              <textarea className="qibi-textarea" rows={2} value={summaryForm.keyEvents} onChange={event => { if (!writable || busy) return; summaryEdited.current = true; setSummaryForm(current => ({ ...current, keyEvents: event.target.value })) }} />
+              <textarea className="qibi-textarea" rows={2} value={summaryForm.keyEvents} onChange={event => { if (!writable || busy) return; summaryEdited.current = true; reportDirty(); setSummaryForm(current => ({ ...current, keyEvents: event.target.value })) }} />
             </Field>
             <Field label={t('cliffhanger')}>
-              <textarea className="qibi-textarea" rows={2} value={summaryForm.cliffhanger} onChange={event => { if (!writable || busy) return; summaryEdited.current = true; setSummaryForm(current => ({ ...current, cliffhanger: event.target.value })) }} />
+              <textarea className="qibi-textarea" rows={2} value={summaryForm.cliffhanger} onChange={event => { if (!writable || busy) return; summaryEdited.current = true; reportDirty(); setSummaryForm(current => ({ ...current, cliffhanger: event.target.value })) }} />
             </Field>
             <div className="qibi-actions">
               <button type="button" className="qibi-btn small primary" disabled={!writable || busy || loadingSummary || Boolean(summaryError) || loadedSummaryFor.current !== chapterId} onClick={() => void submitSummary()}>{t('save')}</button>
-              <button type="button" className="qibi-btn small" disabled={busy || loadingSummary} onClick={() => { if (window.confirm(t('discardInfoDraftConfirm'))) void loadSummary() }}>{t('reload')}</button>
+              <button type="button" className="qibi-btn small" disabled={busy || loadingSummary} onClick={async () => { if (await confirm(t('discardInfoDraftConfirm'))) void loadSummary() }}>{t('reload')}</button>
               {summary?.exists && <span className="qibi-sub">{t('updatedAt')} {summary.updatedAt}</span>}
             </div>
           </div></fieldset>
@@ -1759,15 +2169,15 @@ function ContinuityTab({ call, novelId, chapterId, writable, active, notify, t, 
       {writerError && <div className="qibi-error-text" role="alert">{t('continuityReadFailed')} {writerError} <button type="button" className="qibi-btn small" disabled={busy || loadingWriter} onClick={() => void loadWriter()}>{t('retry')}</button></div>}
       <fieldset className="qibi-form-lock" disabled={busy || loadingWriter || Boolean(writerError) || loadedWriterFor.current !== novelId}><div className="qibi-form">
         <Field label={t('progress')}>
-          <textarea className="qibi-textarea" rows={3} readOnly={!writable} value={writerForm.progress} onChange={event => { if (!writable || busy) return; writerEdited.current = true; setWriterForm(current => ({ ...current, progress: event.target.value })) }} />
+          <textarea className="qibi-textarea" rows={3} readOnly={!writable} value={writerForm.progress} onChange={event => { if (!writable || busy) return; writerEdited.current = true; reportDirty(); setWriterForm(current => ({ ...current, progress: event.target.value })) }} />
         </Field>
         <div className="qibi-field">
           <span className="qibi-label">{t('foreshadowing')}</span>
-          <ForeshadowEditor value={writerForm.foreshadowing} onChange={value => { if (!writable || busy) return; writerEdited.current = true; setWriterForm(current => ({ ...current, foreshadowing: value })) }} disabled={!writable || busy || loadingWriter || Boolean(writerError) || loadedWriterFor.current !== novelId} t={t} />
+          <ForeshadowEditor value={writerForm.foreshadowing} onChange={value => { if (!writable || busy) return; writerEdited.current = true; reportDirty(); setWriterForm(current => ({ ...current, foreshadowing: value })) }} disabled={!writable || busy || loadingWriter || Boolean(writerError) || loadedWriterFor.current !== novelId} t={t} />
         </div>
         <div className="qibi-actions">
           <button type="button" className="qibi-btn small primary" disabled={!writable || busy || loadingWriter || Boolean(writerError) || loadedWriterFor.current !== novelId} onClick={() => void submitWriter()}>{t('save')}</button>
-          <button type="button" className="qibi-btn small" disabled={busy || loadingWriter} onClick={() => { if (window.confirm(t('discardInfoDraftConfirm'))) void loadWriter() }}>{t('reload')}</button>
+          <button type="button" className="qibi-btn small" disabled={busy || loadingWriter} onClick={async () => { if (await confirm(t('discardInfoDraftConfirm'))) void loadWriter() }}>{t('reload')}</button>
           {writerState?.exists && <span className="qibi-sub">{t('updatedAt')} {writerState.updatedAt}</span>}
         </div>
       </div></fieldset>
@@ -1810,13 +2220,14 @@ function ContinuityTab({ call, novelId, chapterId, writable, active, notify, t, 
           </div>
         </div></fieldset>
       )}
-
+      {confirmNode}
     </div>
   )
 }
 
-/** 检索：关键词 + 起笔 BM25 知识库。 */
+/** 检索：关键词 + 起笔 BM25 知识库（含安全关键词高亮）。 */
 function SearchTab({ call, novelId, writable, active, notify, onOpenChapter, t }) {
+  const { confirm, confirmNode } = useConfirm(t)
   const [query, setQuery] = useState('')
   const [result, setResult] = useState(null)
   const [hits, setHits] = useState(null)
@@ -1861,7 +2272,7 @@ function SearchTab({ call, novelId, writable, active, notify, onOpenChapter, t }
   }
 
   const reindex = async () => {
-    if (!window.confirm(t('confirmReindex'))) return
+    if (!(await confirm(t('confirmReindex')))) return
     try {
       setStats(await call('reindexNovel', { novelId }))
       notify('info', t('reindexedNotice'))
@@ -1894,15 +2305,15 @@ function SearchTab({ call, novelId, writable, active, notify, onOpenChapter, t }
           {result.chapters.length === 0 && result.characters.length === 0 && <div className="qibi-sub">{t('searchEmpty')}</div>}
           {result.chapters.map(hit => (
             <button type="button" className="qibi-result" key={`c${hit.id}`} onClick={() => onOpenChapter(hit.novelId, hit.id)}>
-              <strong>{hit.title}</strong>
+              <strong>{highlightText(hit.title, query)}</strong>
               <span className="qibi-sub">{formatWords(hit.wordCount)} {t('words')}</span>
-              <span className="qibi-snippet">{hit.snippet}</span>
+              <span className="qibi-snippet">{highlightText(hit.snippet, query)}</span>
             </button>
           ))}
           {result.characters.map(hit => (
             <div className="qibi-result" key={`p${hit.id}`}>
-              <strong>{hit.name}{hit.role ? ` · ${hit.role}` : ''}</strong>
-              <span className="qibi-snippet">{hit.background}</span>
+              <strong>{highlightText(hit.name, query)}{hit.role ? ` · ${hit.role}` : ''}</strong>
+              <span className="qibi-snippet">{highlightText(hit.background, query)}</span>
             </div>
           ))}
         </>
@@ -1922,27 +2333,63 @@ function SearchTab({ call, novelId, writable, active, notify, onOpenChapter, t }
                 style={openable ? undefined : { cursor: 'default' }}
                 onClick={openable ? () => onOpenChapter(novelId, hit.sourceId) : undefined}
               >
-                <strong>{hit.title}</strong>
+                <strong>{highlightText(hit.title, query)}</strong>
                 <span className="qibi-sub">{hit.score}</span>
-                <span className="qibi-snippet">{hit.content}</span>
+                <span className="qibi-snippet">{highlightText(hit.content, query)}</span>
               </button>
             )
           })}
         </>
       )}
+      {confirmNode}
     </div>
   )
 }
 
-/** 版本历史：列表 + 恢复。 */
-function RevisionsTab({ call, novelId, chapterId, writable, active, notify, onRestored, guard, t }) {
+/** 版本历史：列表 + 正文预览 + 对比当前稿 + 恢复。 */
+function RevisionsTab({ call, novelId, chapterId, currentContent = '', writable, active, notify, onRestored, guard, t }) {
+  const { confirm, confirmNode } = useConfirm(t)
   const [revisions, setRevisions] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
+  const stateLoadSeq = useRef(0)
+  const [previewId, setPreviewId] = useState(null)
+  const [previewMode, setPreviewMode] = useState('diff')
+  const [previewCache, setPreviewCache] = useState({})
+  const [previewLoading, setPreviewLoading] = useState(false)
   const [backups, setBackups] = useState(null)
   const [backupsOpen, setBackupsOpen] = useState(false)
   const [backupsError, setBackupsError] = useState('')
   const [restoringBackup, setRestoringBackup] = useState('')
+
+  useEffect(() => {
+    setPreviewId(null)
+    setPreviewCache({})
+    setPreviewLoading(false)
+  }, [chapterId])
+
+  useEffect(() => {
+    setBackups(null)
+    setBackupsError('')
+    setBackupsOpen(false)
+  }, [novelId])
+
+  const togglePreview = async row => {
+    if (previewId === row.id) { setPreviewId(null); return }
+    setPreviewId(row.id)
+    setPreviewMode('diff')
+    if (previewCache[row.id]) return
+    setPreviewLoading(true)
+    try {
+      const result = await call('revision', { chapterId, revisionId: row.id })
+      setPreviewCache(prev => ({ ...prev, [row.id]: result.revision }))
+    } catch (cause) {
+      notify('error', causeText(cause))
+      setPreviewId(null)
+    } finally {
+      setPreviewLoading(false)
+    }
+  }
 
   const loadBackups = useCallback(async () => {
     if (novelId == null) { setBackups([]); return }
@@ -1957,7 +2404,7 @@ function RevisionsTab({ call, novelId, chapterId, writable, active, notify, onRe
 
   const restoreBackup = async row => {
     if (!writable || restoringBackup) return
-    if (!window.confirm(t('backupRestoreConfirm').replace('{title}', row.title || t('untitled')))) return
+    if (!(await confirm(t('backupRestoreConfirm').replace('{title}', row.title || t('untitled'))))) return
     setRestoringBackup(row.file)
     try {
       const result = await call('restoreChapterBackup', { file: row.file })
@@ -1999,7 +2446,7 @@ function RevisionsTab({ call, novelId, chapterId, writable, active, notify, onRe
       const ok = await guard()
       if (!ok) return
     }
-    if (!window.confirm(t('confirmRestore'))) return
+    if (!(await confirm(t('confirmRestore')))) return
     setBusy(true)
     try {
       const result = await call('restoreRevision', { chapterId, revisionId: row.id })
@@ -2029,18 +2476,42 @@ function RevisionsTab({ call, novelId, chapterId, writable, active, notify, onRe
           <span>{t('revisionsEmptyHint')}</span>
         </div>
       )}
-      {!error && (revisions ?? []).map(row => (
-        <div className="qibi-card" key={row.id}>
-          <div className="qibi-row">
-            <h4>#{row.id} · {row.title || t('untitled')}</h4>
-            <span className="qibi-sub">{row.createdAt}</span>
-            <span className="qibi-spacer" />
-            <span className="qibi-sub">{formatWords(row.wordCount)} {t('words')}</span>
-            <button type="button" className="qibi-btn small" disabled={!writable || busy} onClick={() => void restore(row)}>{t('restore')}</button>
+      {!error && (revisions ?? []).map(row => {
+        const isOpen = previewId === row.id
+        const loaded = previewCache[row.id]
+        return (
+          <div className="qibi-card" key={row.id}>
+            <div className="qibi-row">
+              <h4>#{row.id} · {row.title || t('untitled')}</h4>
+              <span className="qibi-sub">{row.createdAt}</span>
+              <span className="qibi-spacer" />
+              <span className="qibi-sub">{formatWords(row.wordCount)} {t('words')}</span>
+              <button type="button" className="qibi-btn small" onClick={() => void togglePreview(row)}>{isOpen ? t('close') : t('revisionPreview')}</button>
+              <button type="button" className="qibi-btn small" disabled={!writable || busy} onClick={() => void restore(row)}>{t('restore')}</button>
+            </div>
+            <p>{row.reason || '—'}</p>
+            {isOpen && (
+              <div className="qibi-rev-preview">
+                {previewLoading && !loaded ? (
+                  <span className="qibi-sub">{t('revisionLoading')}</span>
+                ) : loaded ? (
+                  <>
+                    <div className="qibi-row">
+                      <div className="qibi-segmented" role="tablist" aria-label={t('diffCompare')}>
+                        <button type="button" role="tab" aria-selected={previewMode === 'diff'} className={previewMode === 'diff' ? 'active' : ''} onClick={() => setPreviewMode('diff')}>{t('revisionDiffCurrent')}</button>
+                        <button type="button" role="tab" aria-selected={previewMode === 'full'} className={previewMode === 'full' ? 'active' : ''} onClick={() => setPreviewMode('full')}>{t('revisionFull')}</button>
+                      </div>
+                    </div>
+                    {previewMode === 'diff'
+                      ? <DiffView before={currentContent} after={loaded.content} t={t} />
+                      : <div className="qibi-rev-prose">{loaded.content}</div>}
+                  </>
+                ) : null}
+              </div>
+            )}
           </div>
-          <p>{row.reason || '—'}</p>
-        </div>
-      ))}
+        )
+      })}
 
       <details
         className="qibi-backups"
@@ -2076,26 +2547,31 @@ function RevisionsTab({ call, novelId, chapterId, writable, active, notify, onRe
           </div>
         ))}
       </details>
+      {confirmNode}
     </div>
   )
 }
 
-/** 导出：生成预览、下载或复制。 */
-function ExportTab({ call, novelId, notify, t }) {
+/** 导出：Markdown / TXT / DOCX / EPUB、按分卷筛选、全书 JSON 归档与金句分享卡片。 */
+function ExportTab({ call, novelId, volumes = [], notify, onOpenShare, t }) {
   const [format, setFormat] = useState('markdown')
   const [onlyPublished, setOnlyPublished] = useState(false)
+  const [volumeId, setVolumeId] = useState('')
   const [result, setResult] = useState(null)
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
     setResult(null)
+    setVolumeId('')
   }, [novelId])
 
   const generate = async () => {
     if (novelId === null || busy) return
     setBusy(true)
     try {
-      setResult(await call('export', { novelId, format, onlyPublished }))
+      const payload = { novelId, format, onlyPublished }
+      if (volumeId) payload.volumeId = Number(volumeId)
+      setResult(await call('export', payload))
     } catch (cause) {
       notify('error', causeText(cause))
     } finally {
@@ -2103,21 +2579,49 @@ function ExportTab({ call, novelId, notify, t }) {
     }
   }
 
-  const download = () => {
-    if (!result) return
-    const blob = new Blob([result.content], { type: 'text/plain;charset=utf-8' })
+  const downloadBlob = (blob, filename) => {
     const url = URL.createObjectURL(blob)
     const anchor = document.createElement('a')
     anchor.href = url
-    anchor.download = result.filename
+    anchor.download = filename
     document.body.appendChild(anchor)
     anchor.click()
     anchor.remove()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
-  const copy = async () => {
+  const download = () => {
     if (!result) return
+    if (result.binary && result.base64) {
+      const binary = atob(result.base64)
+      const bytes = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+      const mime = result.format === 'docx'
+        ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        : 'application/epub+zip'
+      downloadBlob(new Blob([bytes], { type: mime }), result.filename)
+      return
+    }
+    downloadBlob(new Blob([result.content], { type: 'text/plain;charset=utf-8' }), result.filename)
+  }
+
+  const downloadArchive = async () => {
+    if (novelId === null || busy) return
+    setBusy(true)
+    try {
+      const res = await call('exportArchive', { novelId })
+      const blob = new Blob([JSON.stringify(res.archive, null, 2)], { type: 'application/json;charset=utf-8' })
+      downloadBlob(blob, res.filename)
+      notify('info', t('exportArchiveDone'))
+    } catch (cause) {
+      notify('error', causeText(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const copy = async () => {
+    if (!result || result.binary) return
     try {
       await navigator.clipboard.writeText(result.content)
       notify('info', t('exportCopied'))
@@ -2128,18 +2632,36 @@ function ExportTab({ call, novelId, notify, t }) {
 
   return (
     <div className="qibi-pane">
-      <div className="qibi-row">
+      <div className="qibi-row qibi-export-bar">
         <Field label={t('exportFormat')}>
           <select className="qibi-select" value={format} onChange={event => setFormat(event.target.value)}>
-            <option value="markdown">Markdown</option>
-            <option value="txt">TXT</option>
+            <option value="markdown">Markdown (.md)</option>
+            <option value="txt">TXT (.txt)</option>
+            <option value="docx">Word (.docx)</option>
+            <option value="epub">EPUB (.epub)</option>
           </select>
         </Field>
+        {volumes.length > 0 && (
+          <Field label={t('exportVolume')}>
+            <select className="qibi-select" value={volumeId} onChange={event => setVolumeId(event.target.value)}>
+              <option value="">{t('exportAllVolumes')}</option>
+              {volumes.map(vol => <option key={vol.id} value={vol.id}>{vol.title}</option>)}
+            </select>
+          </Field>
+        )}
         <label className="qibi-check">
           <input type="checkbox" checked={onlyPublished} onChange={event => setOnlyPublished(event.target.checked)} />
           {t('exportOnlyPublished')}
         </label>
         <span className="qibi-spacer" />
+        {onOpenShare && (
+          <button type="button" className="qibi-btn small" onClick={onOpenShare}>
+            <IconShare size={13} /> {t('exportShareCard')}
+          </button>
+        )}
+        <button type="button" className="qibi-btn small" disabled={busy || novelId === null} onClick={() => void downloadArchive()}>
+          {t('exportArchive')}
+        </button>
         <button type="button" className="qibi-btn small primary" disabled={busy || novelId === null} onClick={() => void generate()}>{t('exportGenerate')}</button>
       </div>
 
@@ -2148,10 +2670,16 @@ function ExportTab({ call, novelId, notify, t }) {
           <div className="qibi-row">
             <span className="qibi-sub">{result.filename} · {result.chapters} {t('chapters')} · {formatWords(result.wordCount)} {t('words')}</span>
             <span className="qibi-spacer" />
-            <button type="button" className="qibi-btn small" onClick={() => void copy()}>{t('exportCopy')}</button>
+            {!result.binary && <button type="button" className="qibi-btn small" onClick={() => void copy()}>{t('exportCopy')}</button>}
             <button type="button" className="qibi-btn small primary" onClick={download}>{t('exportDownload')}</button>
           </div>
-          <textarea className="qibi-textarea preview mono" readOnly value={result.content} />
+          {result.binary ? (
+            <div className="qibi-card qibi-export-binary">
+              <p>{t('exportBinaryReady').replace('{format}', result.format.toUpperCase()).replace('{chapters}', String(result.chapters)).replace('{words}', formatWords(result.wordCount))}</p>
+            </div>
+          ) : (
+            <textarea className="qibi-textarea preview mono" readOnly value={result.content} />
+          )}
         </>
       )}
     </div>
@@ -2318,12 +2846,49 @@ function ThemedWorkbench(props) {
 
 /** 主面板组件。主题只改变父级样式，编辑与数据状态不被重新初始化。 */
 function Workbench({ call, t, appearance }) {
+  const { confirm, confirmNode } = useConfirm(t)
   const [status, setStatus] = useState(null)
   const [phase, setPhase] = useState('loading')
   const [error, setError] = useState(null)
+  const stateLoadSeq = useRef(0)
   const [loadEpoch, setLoadEpoch] = useState(0)
   const [dataSettingsOpen, setDataSettingsOpen] = useState(false)
   const [dataSettingsBusy, setDataSettingsBusy] = useState(false)
+  const [novelMenuOpen, setNovelMenuOpen] = useState(false)
+  const [globalMenuOpen, setGlobalMenuOpen] = useState(false)
+  const [sideCollapsed, setSideCollapsed] = useState(() => readFlag(SIDE_COLLAPSED_KEY))
+  const [sideWidth, setSideWidth] = useState(() => {
+    const saved = Number(readJson(SIDE_WIDTH_KEY, 248))
+    return Number.isFinite(saved) ? Math.min(420, Math.max(180, saved)) : 248
+  })
+  const [resizingSide, setResizingSide] = useState(false)
+  const [collapsedVols, setCollapsedVols] = useState(() => readJson('qibi:collapsed-vols', {}))
+  const [chapterContext, setChapterContext] = useState(null)
+  const [quickJumpOpen, setQuickJumpOpen] = useState(false)
+  const [quickJumpQuery, setQuickJumpQuery] = useState('')
+  const [quickJumpIndex, setQuickJumpIndex] = useState(0)
+  const [hintsOpen, setHintsOpen] = useState(() => {
+    try {
+      const raw = globalThis.localStorage?.getItem(HINTS_OPEN_KEY)
+      return raw === null ? true : raw === '1'
+    } catch { return true }
+  })
+  const [refDockOpen, setRefDockOpen] = useState(false)
+  const [refDockTab, setRefDockTab] = useState('outline')
+  const [refWriterState, setRefWriterState] = useState(null)
+  const [selectedLen, setSelectedLen] = useState(0)
+  const [findCase, setFindCase] = useState(false)
+  const [findRegex, setFindRegex] = useState(false)
+  const [aiDocked, setAiDocked] = useState(() => {
+    try {
+      const raw = globalThis.localStorage?.getItem(AI_DOCK_KEY)
+      return raw === null ? true : raw === '1'
+    } catch { return true }
+  })
+  const charactersDirtyRef = useRef(false)
+  const continuityDirtyRef = useRef(false)
+  const onCharactersDirty = useCallback(flag => { charactersDirtyRef.current = Boolean(flag) }, [])
+  const onContinuityDirty = useCallback(flag => { continuityDirtyRef.current = Boolean(flag) }, [])
 
   const [novels, setNovels] = useState([])
   const [novelId, setNovelId] = useState(null)
@@ -2356,7 +2921,10 @@ function Workbench({ call, t, appearance }) {
   const [chapterDialog, setChapterDialog] = useState(null)
   const [aiInfo, setAiInfo] = useState(null)
   const [aiInfoLoading, setAiInfoLoading] = useState(false)
-  const [aiModelKey, setAiModelKey] = useState('')
+  const [aiModelKey, setAiModelKey] = useState(() => {
+    try { return globalThis.localStorage?.getItem(AI_MODEL_KEY) || '' } catch { return '' }
+  })
+  const aiCatalogRef = useRef([])
   const aiInfoSequence = useRef(0)
   const [aiOpen, setAiOpen] = useState(false)
   const [aiSelection, setAiSelection] = useState(null)
@@ -2365,6 +2933,7 @@ function Workbench({ call, t, appearance }) {
   const [findQuery, setFindQuery] = useState('')
   const [findReplace, setFindReplace] = useState('')
   const [findIndex, setFindIndex] = useState(0)
+  const findReplaceRef = useRef(null)
   const [contextMenu, setContextMenu] = useState(null)
   const [novelQuery, setNovelQuery] = useState('')
   const [chapterQuery, setChapterQuery] = useState('')
@@ -2374,7 +2943,16 @@ function Workbench({ call, t, appearance }) {
   const [outlines, setOutlines] = useState([])
   const [outlineMarkers, setOutlineMarkers] = useState(() => readJson('qibi:outline-markers', {}))
   const [markerEditing, setMarkerEditing] = useState(null)
+  const [extras, setExtras] = useState(null)
+  const extrasRef = useRef(null)
+  useEffect(() => { extrasRef.current = extras }, [extras])
+  const [volumesList, setVolumesList] = useState([])
+  const [customMoodInput, setCustomMoodInput] = useState('')
+  const [shareOpen, setShareOpen] = useState(false)
   const editorRef = useRef(null)
+  const refreshNovelsSeqRef = useRef(0)
+  const refreshChaptersSeqRef = useRef(0)
+  const goalCelebratedRef = useRef('')
 
   const dirtyRef = useRef(false)
   const chapterRef = useRef(null)
@@ -2397,6 +2975,10 @@ function Workbench({ call, t, appearance }) {
   const selectAiModel = useCallback(next => {
     setAiInfoLoading(true)
     setAiModelKey(next)
+    try {
+      if (next) globalThis.localStorage?.setItem(AI_MODEL_KEY, next)
+      else globalThis.localStorage?.removeItem(AI_MODEL_KEY)
+    } catch { /* ignore storage errors */ }
   }, [])
   const continuity = useContinuityJobs({ call, status, novelId, writable, notify, t })
   const chapterSubmitRef = useRef(false)
@@ -2423,43 +3005,111 @@ function Workbench({ call, t, appearance }) {
   }, [])
 
   useEffect(() => {
-    if (!notice || notice.kind === 'error') return undefined
+    if (!notice || notice.kind === 'error' || notice.action) return undefined
     const timer = setTimeout(() => setNotice(null), 5000)
     return () => clearTimeout(timer)
   }, [notice])
 
   useEffect(() => { writeFlag('qibi:zen', zen) }, [zen])
+  useEffect(() => { writeFlag(SIDE_COLLAPSED_KEY, sideCollapsed) }, [sideCollapsed])
+  useEffect(() => { writeJson(SIDE_WIDTH_KEY, sideWidth) }, [sideWidth])
+  useEffect(() => { writeFlag(AI_DOCK_KEY, aiDocked) }, [aiDocked])
+  useEffect(() => { writeFlag(HINTS_OPEN_KEY, hintsOpen) }, [hintsOpen])
+  useEffect(() => { writeJson('qibi:collapsed-vols', collapsedVols) }, [collapsedVols])
 
-
-  // Alt+F 专注模式：与起笔一致，隐藏左右栏并放大正文。
+  // 侧栏拖拽调宽。
   useEffect(() => {
-    const onKey = event => {
-      if (!event.altKey || event.ctrlKey || event.metaKey) return
-      if (event.key !== 'f' && event.key !== 'F') return
-      event.preventDefault()
-      setZen(value => !value)
-      // 专注模式只留正文，避免停在大纲/人物页签时看不到内容。
-      setTab('body')
+    if (!resizingSide) return undefined
+    const onMove = event => {
+      const rootEl = document.querySelector('.qibi-body')
+      const left = rootEl ? rootEl.getBoundingClientRect().left : 0
+      const next = Math.min(420, Math.max(180, Math.round(event.clientX - left)))
+      setSideWidth(next)
     }
-    window.addEventListener('keydown', onKey, true)
-    return () => window.removeEventListener('keydown', onKey, true)
-  }, [])
+    const onUp = () => setResizingSide(false)
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    return () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+    }
+  }, [resizingSide])
 
-  // AI 模型目录来自 DSH 的 llm 注册表；默认模型只是初始选中项。
+  // 写作参考栏：按需加载一次写作状态（伏笔）。
+  useEffect(() => {
+    setRefWriterState(null)
+  }, [novelId])
+  useEffect(() => {
+    if (!refDockOpen || refDockTab !== 'foreshadow' || novelId === null || tab !== 'body') return undefined
+    let cancelled = false
+    ;(async () => {
+      try {
+        const result = await call('writerState', { novelId })
+        if (!cancelled) setRefWriterState(result.writerState ?? null)
+      } catch {
+        if (!cancelled) setRefWriterState(null)
+      }
+    })()
+    return () => { cancelled = true }
+  }, [call, novelId, refDockOpen, refDockTab, tab])
+
+  // Load companion studio metadata (`qibi-extras.json`) and volume list per novel.
+  useEffect(() => {
+    if (novelId === null) { setExtras(null); setVolumesList([]); return undefined }
+    let cancelled = false
+    ;(async () => {
+      try {
+        const [exRes, volRes] = await Promise.all([
+          call('extras', { novelId }).catch(() => ({ extras: null })),
+          call('volumes', { novelId }).catch(() => ({ volumes: [] })),
+        ])
+        if (!cancelled) {
+          setExtras(exRes?.extras ?? null)
+          setVolumesList(Array.isArray(volRes?.volumes) ? volRes.volumes : [])
+        }
+      } catch { /* non-fatal */ }
+    })()
+    return () => { cancelled = true }
+  }, [call, novelId])
+
+  const saveExtras = useCallback(async patch => {
+    if (novelId === null || !writable) return
+    setExtras(prev => ({ ...(prev ?? {}), ...patch }))
+    try {
+      const res = await call('saveExtras', { novelId, patch })
+      if (res?.extras) setExtras(res.extras)
+    } catch (cause) {
+      notify('error', causeText(cause))
+    }
+  }, [call, novelId, notify, writable])
+
+  // 全局点击关闭浮层菜单。
+  useEffect(() => {
+    if (!novelMenuOpen && !globalMenuOpen && !chapterContext) return undefined
+    const close = () => { setNovelMenuOpen(false); setGlobalMenuOpen(false); setChapterContext(null) }
+    window.addEventListener('click', close)
+    return () => window.removeEventListener('click', close)
+  }, [novelMenuOpen, globalMenuOpen, chapterContext])
+
+  // AI 模型目录来自 DSH 的 llm 注册表；切换模型时跳过全量目录扫描，仅刷新当前模型能力。
   useEffect(() => {
     let cancelled = false
+    const sequence = ++aiInfoSequence.current
+    const skipCatalog = aiCatalogRef.current.length > 0
     setAiInfoLoading(true)
     ;(async () => {
       try {
-        const info = await call('aiInfo', aiModelKey ? { modelKey: aiModelKey } : {})
-        if (!cancelled) {
-          setAiInfo(info)
-          setAiModelKey(current => current || info?.model || '')
-        }
+        const payload = { ...(aiModelKey ? { modelKey: aiModelKey } : {}), ...(skipCatalog ? { skipCatalog: true } : {}) }
+        const info = await call('aiInfo', payload)
+        if (cancelled || sequence !== aiInfoSequence.current) return
+        if (!info.catalogSkipped && Array.isArray(info.models)) aiCatalogRef.current = info.models
+        const merged = info.catalogSkipped ? { ...info, models: aiCatalogRef.current } : info
+        setAiInfo(merged)
+        setAiModelKey(current => current || merged?.model || '')
       } catch {
         // 没有可用的模型服务时保持 null，面板显示不可用。
       } finally {
-        if (!cancelled) setAiInfoLoading(false)
+        if (!cancelled && sequence === aiInfoSequence.current) setAiInfoLoading(false)
       }
     })()
     return () => { cancelled = true }
@@ -2569,7 +3219,9 @@ function Workbench({ call, t, appearance }) {
   }, [])
 
   const refreshNovels = useCallback(async (preferred) => {
+    const seq = ++refreshNovelsSeqRef.current
     const list = await call('novels', {})
+    if (seq !== refreshNovelsSeqRef.current) return list.novels
     setNovels(list.novels)
     if (list.novels.length === 0) {
       setNovelId(null)
@@ -2591,7 +3243,9 @@ function Workbench({ call, t, appearance }) {
       setChapterId(null)
       return []
     }
+    const seq = ++refreshChaptersSeqRef.current
     const result = await call('chapters', { novelId: id })
+    if (seq !== refreshChaptersSeqRef.current) return result.chapters
     setChapters(result.chapters)
     setChapterId(previous => {
       const wanted = preferred !== undefined ? preferred : previous
@@ -2604,7 +3258,7 @@ function Workbench({ call, t, appearance }) {
 
   useEffect(() => {
     const beforeUnload = event => {
-      if (!dirtyRef.current && !saveInFlightRef.current) return
+      if (!dirtyRef.current && !saveInFlightRef.current && !charactersDirtyRef.current && !continuityDirtyRef.current) return
       event.preventDefault()
       event.returnValue = ''
     }
@@ -2722,6 +3376,19 @@ function Workbench({ call, t, appearance }) {
       setNovels(previous => previous.map(row => (row.id === current.novelId
         ? { ...row, wordCount: row.wordCount - current.wordCount + result.chapter.wordCount }
         : row)))
+      const netGain = Number(result.chapter.wordCount ?? 0) - Number(current.wordCount ?? 0)
+      if (netGain > 0 && current.novelId != null) {
+        const now = new Date()
+        const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+        const prevLog = extrasRef.current?.writingLog && typeof extrasRef.current.writingLog === 'object' ? extrasRef.current.writingLog : {}
+        const nextLog = { ...prevLog, [day]: Math.max(0, Number(prevLog[day] ?? 0) + netGain) }
+        setExtras(prev => {
+          const next = { ...(prev ?? {}), writingLog: nextLog }
+          extrasRef.current = next
+          return next
+        })
+        void call('saveExtras', { novelId: current.novelId, patch: { writingLog: nextLog } }).catch(() => {})
+      }
       return true
     } catch (cause) {
       if (chapterIdRef.current !== current.id) return false
@@ -2743,8 +3410,9 @@ function Workbench({ call, t, appearance }) {
     return () => clearTimeout(timer)
   }, [draft, dirty, conflict, writable, chapter, save])
 
-  // ---- 轮询：发现磁盘上的变化（Agent 写入 / 起笔本体） ----
+  // ---- 轮询：仅在 ready 阶段发现磁盘变化（Agent 写入 / 起笔本体） ----
   useEffect(() => {
+    if (phase !== 'ready') return undefined
     let cancelled = false
     let running = false
     const timer = setInterval(async () => {
@@ -2771,6 +3439,7 @@ function Workbench({ call, t, appearance }) {
         setNovels(novelList.novels)
         const target = chapterRef.current?.id ?? chapterId
         if (target && !list.chapters.some(row => row.id === target)) {
+          if (chapterIdRef.current !== target) return
           if (dirtyRef.current) { notify('error', t('chapterRemovedDraftKept')); return }
           chapterRef.current = null
           chapterIdRef.current = null
@@ -2799,7 +3468,7 @@ function Workbench({ call, t, appearance }) {
       }
     }, 2500)
     return () => { cancelled = true; clearInterval(timer) }
-  }, [adoptChapter, call, chapterId, notify, novelId, t])
+  }, [adoptChapter, call, chapterId, notify, novelId, phase, t])
 
   // ---- 交互 ----
   const guardDirty = useCallback(() => {
@@ -2827,11 +3496,12 @@ function Workbench({ call, t, appearance }) {
     if (outlineGuardRef.current && !(await outlineGuardRef.current())) return false
     const ok = await guardDirty()
     if (!ok) return false
-    if (['characters', 'continuity'].includes(tab)) {
-      return window.confirm(t('dataSettingsInfoPageConfirm'))
+    const hasInfoDirty = (tab === 'characters' && charactersDirtyRef.current) || (tab === 'continuity' && continuityDirtyRef.current)
+    if (hasInfoDirty) {
+      return confirm(t('dataSettingsInfoPageConfirm'))
     }
     return true
-  }, [guardDirty, tab, t])
+  }, [confirm, guardDirty, tab, t])
 
   const finishDataSettingsSave = useCallback(() => {
     setDataSettingsOpen(false)
@@ -2839,51 +3509,70 @@ function Workbench({ call, t, appearance }) {
   }, [retryStatus])
 
   const chooseNovel = useCallback(async id => {
-    if (id === novelId) return
-    if (outlineGuardRef.current && !(await outlineGuardRef.current())) return
-    const ok = await guardDirty()
-    if (!ok || transitionRef.current) return
-    chapterRef.current = null
-    chapterIdRef.current = null
-    draftRef.current = ''
-    setNovelId(id)
-    setChapterId(null)
-    setChapter(null)
-    setDraft('')
-    setDirty(false)
-    setCreating(false)
-    setNewTitle('')
-    setTab('body')
+    if (id === novelId || transitionRef.current) return
+    transitionRef.current = true
+    setTransitioning(true)
+    try {
+      if (outlineGuardRef.current && !(await outlineGuardRef.current())) return
+      const ok = await guardDirty()
+      if (!ok) return
+      chapterRef.current = null
+      chapterIdRef.current = null
+      draftRef.current = ''
+      setNovelId(id)
+      setChapterId(null)
+      setChapter(null)
+      setDraft('')
+      setDirty(false)
+      setCreating(false)
+      setNewTitle('')
+      setTab('body')
+    } finally {
+      transitionRef.current = false
+      setTransitioning(false)
+    }
   }, [guardDirty, novelId])
 
   const chooseChapter = useCallback(async id => {
-    if (id === chapterId) return
-    const ok = await guardDirty()
-    if (!ok || transitionRef.current) return
-    // 先把旧章节从可编辑状态里摘掉，加载期间不允许把输入写回上一章。
-    chapterRef.current = null
-    chapterIdRef.current = id
-    draftRef.current = ''
-    setChapter(null)
-    setDraft('')
-    setDirty(false)
-    setConflict(null)
-    setSaveState('idle')
-    setChapterId(id)
+    if (id === chapterId || transitionRef.current) return
+    transitionRef.current = true
+    setTransitioning(true)
+    try {
+      const ok = await guardDirty()
+      if (!ok) return
+      // 先把旧章节从可编辑状态里摘掉，加载期间不允许把输入写回上一章。
+      chapterRef.current = null
+      chapterIdRef.current = id
+      draftRef.current = ''
+      setChapter(null)
+      setDraft('')
+      setDirty(false)
+      setConflict(null)
+      setSaveState('idle')
+      setChapterId(id)
+    } finally {
+      transitionRef.current = false
+      setTransitioning(false)
+    }
   }, [chapterId, guardDirty])
 
   const reload = useCallback(async (options = {}) => {
     if (chapterId === null || transitionRef.current) return
+    let force = options.force === true
+    if (!force && !writable && dirtyRef.current) {
+      if (!(await confirm(t('discardDraftConfirm')))) return
+      force = true
+    }
     transitionRef.current = true
     setTransitioning(true)
     try {
-      if (options.force !== true && !(await guardDirty())) return
+      if (!force && !(await guardDirty())) return
       setNotice(null)
       const loaded = await call('chapter', { chapterId })
       if (chapterIdRef.current === chapterId) adoptChapter(loaded.chapter)
     } catch (cause) { notify('error', causeText(cause)) }
     finally { transitionRef.current = false; setTransitioning(false) }
-  }, [adoptChapter, call, chapterId, guardDirty, notify])
+  }, [adoptChapter, call, chapterId, confirm, guardDirty, notify, t, writable])
 
   const toggleWritable = useCallback(async () => {
     if (!writable) {
@@ -2937,8 +3626,19 @@ function Workbench({ call, t, appearance }) {
     if (!ok) return
     const saved = chapterRef.current
     if (!saved || saved.id !== current.id) return
-    setChapterDialog({ chapterId: saved.id, form: { title: saved.title, status: saved.status || '草稿' }, busy: false })
-  }, [guardDirty])
+    const meta = chapters.find(row => row.id === saved.id)
+    const currentMood = extras?.moods?.[String(saved.id)] ?? ''
+    setChapterDialog({
+      chapterId: saved.id,
+      form: {
+        title: saved.title,
+        status: saved.status || '草稿',
+        volumeId: meta?.volumeId == null ? '' : String(meta.volumeId),
+        mood: currentMood,
+      },
+      busy: false,
+    })
+  }, [chapters, extras?.moods, guardDirty])
 
   const submitChapter = useCallback(async () => {
     const current = chapterRef.current
@@ -2949,8 +3649,15 @@ function Workbench({ call, t, appearance }) {
     setChapterDialog(previous => previous ? { ...previous, busy: true } : previous)
     try {
       await runTransition(async () => {
-        const result = await call('updateChapter', { chapterId: current.id, title: chapterDialog.form.title, status: chapterDialog.form.status })
+        const payload = { chapterId: current.id, title: chapterDialog.form.title, status: chapterDialog.form.status }
+        if (volumesList.length > 0) payload.volumeId = chapterDialog.form.volumeId === '' ? null : Number(chapterDialog.form.volumeId)
+        const result = await call('updateChapter', payload)
         if (chapterIdRef.current === result.chapter.id) adoptChapter(result.chapter)
+        await refreshChapters(novelId, result.chapter.id)
+        const nextMoods = { ...(extras?.moods ?? {}) }
+        if (chapterDialog.form.mood) nextMoods[String(current.id)] = chapterDialog.form.mood
+        else delete nextMoods[String(current.id)]
+        void saveExtras({ moods: nextMoods })
         setChapterDialog(null)
         notify('info', t('savedNotice'))
         if (result.becamePublished) continuity.enqueue(result.chapter, true, sourceScope)
@@ -2960,23 +3667,25 @@ function Workbench({ call, t, appearance }) {
       chapterSubmitRef.current = false
       setChapterDialog(previous => previous?.chapterId === current.id ? { ...previous, busy: false } : previous)
     }
-  }, [adoptChapter, call, chapterDialog, continuity, notify, runTransition, t, writable])
+  }, [adoptChapter, call, chapterDialog, continuity, extras?.moods, novelId, notify, refreshChapters, runTransition, saveExtras, t, volumesList.length, writable])
 
-  const deleteChapter = useCallback(async () => {
-    const current = chapterRef.current
+  const deleteChapter = useCallback(async targetChapter => {
+    const current = targetChapter ?? chapterRef.current
     if (!current) return
     const ok = await guardDirty()
     if (!ok) return
-    if (!window.confirm(t('confirmDeleteChapter'))) return
+    if (!(await confirm(t('confirmDeleteChapter'), { danger: true }))) return
     await runTransition(async () => {
     try {
       setChapterDialog(null)
       const result = await call('deleteChapter', { chapterId: current.id, confirm: true })
-      chapterRef.current = null
-      chapterIdRef.current = null
-      setChapter(null)
-      setDraft('')
-      setDirty(false)
+      if (chapterIdRef.current === current.id) {
+        chapterRef.current = null
+        chapterIdRef.current = null
+        setChapter(null)
+        setDraft('')
+        setDirty(false)
+      }
       await refreshChapters(novelId)
       await refreshNovels(novelId)
       notify('info', result?.backupPath ? `${t('deletedNotice')} · ${result.backupPath}` : t('deletedNotice'))
@@ -2984,7 +3693,7 @@ function Workbench({ call, t, appearance }) {
       notify('error', causeText(cause))
     }
     })
-  }, [runTransition, call, guardDirty, novelId, notify, refreshChapters, refreshNovels, t])
+  }, [confirm, runTransition, call, guardDirty, novelId, notify, refreshChapters, refreshNovels, t])
 
   const openNovelCreate = useCallback(() => {
     const form = novelForm({ title: '', author: status?.user?.username ?? '', genre: '玄幻', status: '连载中', intro: '' })
@@ -3003,11 +3712,11 @@ function Workbench({ call, t, appearance }) {
     setNovelDialog(current => current ? { ...current, form: { ...current.form, [key]: value }, error: '' } : current)
   }, [writable])
 
-  const closeNovelDialog = useCallback(() => {
+  const closeNovelDialog = useCallback(async () => {
     if (!novelDialog || novelRequestRef.current || novelDialog.busy) return
-    if (novelFormDirty(novelDialog.form, novelDialog.initial) && !window.confirm(t('novelDiscardChanges'))) return
+    if (novelFormDirty(novelDialog.form, novelDialog.initial) && !(await confirm(t('novelDiscardChanges')))) return
     setNovelDialog(null)
-  }, [novelDialog, t])
+  }, [confirm, novelDialog, t])
 
   const submitNovel = useCallback(async () => {
     if (!novelDialog || novelDialog.busy || novelRequestRef.current || !writable) return
@@ -3065,7 +3774,7 @@ function Workbench({ call, t, appearance }) {
     const snapshot = novelDialog
     if (!snapshot || snapshot.mode !== 'edit' || snapshot.id == null || !writable || snapshot.busy || novelRequestRef.current) return
     const confirmation = t('novelDeleteConfirm').replace('{title}', snapshot.original?.title ?? snapshot.form.title)
-    if (!window.confirm(confirmation)) return
+    if (!(await confirm(confirmation, { danger: true }))) return
     novelRequestRef.current = true
     setNovelDialog(current => current ? { ...current, busy: true, error: '' } : current)
     let committed = false
@@ -3097,20 +3806,28 @@ function Workbench({ call, t, appearance }) {
 
   const openChapterFromSearch = useCallback(async (targetNovelId, targetChapterId) => {
     if (targetNovelId === novelId && targetChapterId === chapterIdRef.current) { setTab('body'); return }
-    if (targetNovelId !== novelId && outlineGuardRef.current && !(await outlineGuardRef.current())) return
-    const ok = await guardDirty()
-    if (!ok || transitionRef.current) return
-    chapterRef.current = null
-    chapterIdRef.current = targetChapterId
-    draftRef.current = ''
-    setChapter(null)
-    setDraft('')
-    setDirty(false)
-    setConflict(null)
-    setSaveState('idle')
-    if (targetNovelId !== novelId) setNovelId(targetNovelId)
-    setChapterId(targetChapterId)
-    setTab('body')
+    if (transitionRef.current) return
+    transitionRef.current = true
+    setTransitioning(true)
+    try {
+      if (targetNovelId !== novelId && outlineGuardRef.current && !(await outlineGuardRef.current())) return
+      const ok = await guardDirty()
+      if (!ok) return
+      chapterRef.current = null
+      chapterIdRef.current = targetChapterId
+      draftRef.current = ''
+      setChapter(null)
+      setDraft('')
+      setDirty(false)
+      setConflict(null)
+      setSaveState('idle')
+      if (targetNovelId !== novelId) setNovelId(targetNovelId)
+      setChapterId(targetChapterId)
+      setTab('body')
+    } finally {
+      transitionRef.current = false
+      setTransitioning(false)
+    }
   }, [guardDirty, novelId])
 
   const onChapterRestored = useCallback(async restored => {
@@ -3123,20 +3840,42 @@ function Workbench({ call, t, appearance }) {
     adoptChapter(restored)
   }, [adoptChapter, notify, t])
 
-  // ---- 查找替换 ----
-  const findMatches = useMemo(() => {
+  // ---- 查找替换（支持区分大小写 / 正则 / 上限提示） ----
+  const findState = useMemo(() => {
     const query = findQuery
-    if (!query) return []
-    const list = []
-    let from = 0
-    while (list.length < 1000) {
-      const at = draft.indexOf(query, from)
-      if (at < 0) break
-      list.push(at)
-      from = at + Math.max(1, query.length)
+    if (!query) return { matches: [], error: '', overflow: false }
+    if (findRegex) {
+      let regex
+      try {
+        regex = new RegExp(query, findCase ? 'g' : 'gi')
+      } catch {
+        return { matches: [], error: t('findRegexInvalid'), overflow: false }
+      }
+      const list = []
+      let overflow = false
+      let match
+      while ((match = regex.exec(draft)) !== null) {
+        if (list.length >= FIND_LIMIT) { overflow = true; break }
+        list.push({ at: match.index, length: match[0].length })
+        if (match[0].length === 0) regex.lastIndex += 1
+      }
+      return { matches: list, error: '', overflow }
     }
-    return list
-  }, [draft, findQuery])
+    const haystack = findCase ? draft : draft.toLowerCase()
+    const needle = findCase ? query : query.toLowerCase()
+    const list = []
+    let overflow = false
+    let from = 0
+    while (true) {
+      const at = haystack.indexOf(needle, from)
+      if (at < 0) break
+      if (list.length >= FIND_LIMIT) { overflow = true; break }
+      list.push({ at, length: query.length })
+      from = at + Math.max(1, needle.length)
+    }
+    return { matches: list, error: '', overflow }
+  }, [draft, findQuery, findCase, findRegex, t])
+  const findMatches = findState.matches
 
   // 不经历史栈的写入：撤销/重做与内部恢复用。
   const applyDraft = useCallback(next => {
@@ -3154,46 +3893,78 @@ function Workbench({ call, t, appearance }) {
   }, [applyDraft])
 
   const undo = useCallback(() => {
-    if (transitionRef.current || !writable) return false
+    if (transitionRef.current || !writable || conflict !== null) return false
     const previous = undoHistory(historyRef.current, draftRef.current)
     if (previous === null) return false
     applyDraft(previous)
     return true
-  }, [applyDraft, writable])
+  }, [applyDraft, conflict, writable])
 
   const redo = useCallback(() => {
-    if (transitionRef.current || !writable) return false
+    if (transitionRef.current || !writable || conflict !== null) return false
     const next = redoHistory(historyRef.current, draftRef.current)
     if (next === null) return false
     applyDraft(next)
     return true
-  }, [applyDraft, writable])
+  }, [applyDraft, conflict, writable])
 
   // ---- 一键排版：只统一段首缩进，保留原有空行 ----
   const autoFormat = useCallback(() => {
+    if (transitionRef.current || !writable || conflict !== null || !chapterRef.current) return
     const doc = draftRef.current
     if (!doc) return
     const formatted = formatDraftText(doc)
     if (formatted !== doc) editDraft(formatted)
-  }, [editDraft])
+  }, [conflict, editDraft, writable])
 
   // ---- 去除空行：独立操作，保留代码围栏内部空行 ----
   const removeBlankLinesAction = useCallback(() => {
+    if (transitionRef.current || !writable || conflict !== null || !chapterRef.current) return
     const doc = draftRef.current
     if (!doc) return
     const formatted = removeBlankLines(doc)
     if (formatted !== doc) editDraft(formatted)
-  }, [editDraft])
+  }, [conflict, editDraft, writable])
+
+  // ---- 智能弯引号：英文直引号成对转为中文弯引号 ----
+  const convertQuotesAction = useCallback(() => {
+    if (transitionRef.current || !writable || conflict !== null || !chapterRef.current) return
+    const doc = draftRef.current
+    if (!doc) return
+    const converted = convertQuotes(doc)
+    if (converted !== doc) {
+      editDraft(converted)
+      notify('info', t('smartQuotesDone'))
+    } else {
+      notify('info', t('smartQuotesNone'))
+    }
+  }, [conflict, editDraft, notify, t, writable])
+
+  const insertSnippetText = useCallback(text => {
+    if (!writable || !chapterRef.current || !text) return
+    setTab('body')
+    requestAnimationFrame(() => {
+      const editor = editorRef.current
+      const current = draftRef.current
+      const at = editor && typeof editor.selectionStart === 'number' ? editor.selectionStart : current.length
+      editDraft(`${current.slice(0, at)}${text}${current.slice(at)}`)
+      if (editor) {
+        editor.focus()
+        const next = at + text.length
+        editor.setSelectionRange(next, next)
+      }
+    })
+  }, [editDraft, writable])
 
   const selectMatch = useCallback((index) => {
     const editor = editorRef.current
     if (!editor || findMatches.length === 0) return
     const normalized = ((index % findMatches.length) + findMatches.length) % findMatches.length
-    const at = findMatches[normalized]
+    const hit = findMatches[normalized]
     editor.focus()
-    editor.setSelectionRange(at, at + findQuery.length)
-    editor.scrollTop = Math.max(0, (draft.length ? at / draft.length : 0) * editor.scrollHeight - editor.clientHeight / 2)
-  }, [draft.length, findMatches, findQuery.length])
+    editor.setSelectionRange(hit.at, hit.at + hit.length)
+    scrollTextareaToIndex(editor, hit.at)
+  }, [findMatches])
 
   const openFind = useCallback((focusReplace) => {
     setFindOpen(true)
@@ -3206,32 +3977,93 @@ function Workbench({ call, t, appearance }) {
         return
       }
     }
-    if (focusReplace) setTimeout(() => { editor?.focus() }, 0)
+    if (focusReplace) setTimeout(() => { findReplaceRef.current?.focus() }, 0)
   }, [draft])
 
   const findStep = useCallback(direction => {
     if (findMatches.length === 0) return
-    const next = findIndex + direction
+    const len = findMatches.length
+    const next = ((findIndex + direction) % len + len) % len
     setFindIndex(next)
     selectMatch(next)
   }, [findIndex, findMatches.length, selectMatch])
 
   const replaceOne = useCallback(() => {
-    if (findMatches.length === 0) return
-    const at = findMatches[Math.min(Math.max(findIndex, 0), findMatches.length - 1)]
-    const next = `${draft.slice(0, at)}${findReplace}${draft.slice(at + findQuery.length)}`
+    if (transitionRef.current || !writable || conflict !== null || findMatches.length === 0) return
+    const normalized = ((findIndex % findMatches.length) + findMatches.length) % findMatches.length
+    const hit = findMatches[normalized]
+    const next = `${draft.slice(0, hit.at)}${findReplace}${draft.slice(hit.at + hit.length)}`
     editDraft(next)
-    setTimeout(() => selectMatch(findIndex), 0)
+    setTimeout(() => selectMatch(normalized), 0)
     notify('info', t('findReplacedOne'))
-  }, [draft, editDraft, findIndex, findMatches, findQuery.length, findReplace, notify, selectMatch, t])
+  }, [conflict, draft, editDraft, findIndex, findMatches, findReplace, notify, selectMatch, t, writable])
 
   const replaceAll = useCallback(() => {
-    if (findMatches.length === 0) return
+    if (transitionRef.current || !writable || conflict !== null || findMatches.length === 0) return
     const count = findMatches.length
-    editDraft(draft.split(findQuery).join(findReplace))
+    if (findRegex) {
+      try {
+        const regex = new RegExp(findQuery, findCase ? 'g' : 'gi')
+        editDraft(draft.replace(regex, findReplace))
+      } catch {
+        notify('error', t('findRegexInvalid'))
+        return
+      }
+    } else if (findCase) {
+      editDraft(draft.split(findQuery).join(findReplace))
+    } else {
+      let out = ''
+      let last = 0
+      for (const hit of findMatches) {
+        out += draft.slice(last, hit.at) + findReplace
+        last = hit.at + hit.length
+      }
+      out += draft.slice(last)
+      editDraft(out)
+    }
     setFindIndex(0)
     notify('info', t('findReplacedAll').replace('{n}', String(count)))
-  }, [draft, editDraft, findMatches.length, findQuery, findReplace, notify, t])
+  }, [draft, editDraft, findCase, findMatches, findQuery, findRegex, findReplace, notify, t])
+
+  // 全局快捷键：Alt+F 专注、Ctrl+S 保存、Ctrl+K 快速跳章、Alt+↑/↓ 切章。
+  useEffect(() => {
+    const onKey = event => {
+      const mod = event.ctrlKey || event.metaKey
+      if (event.altKey && !mod) {
+        if (event.key === 'f' || event.key === 'F') {
+          if (typeof document !== 'undefined' && document.querySelector('[role="dialog"][aria-modal="true"]')) return
+          event.preventDefault()
+          setZen(value => !value)
+          setTab('body')
+          return
+        }
+        if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+          const idx = chapters.findIndex(row => row.id === chapterIdRef.current)
+          const target = event.key === 'ArrowUp' ? chapters[idx - 1] : chapters[idx + 1]
+          if (target) {
+            event.preventDefault()
+            void chooseChapter(target.id)
+          }
+          return
+        }
+      }
+      if (mod && !event.altKey && event.key.toLowerCase() === 's') {
+        if (chapterRef.current && writable) {
+          event.preventDefault()
+          void save({ force: false }).then(ok => { if (ok) notify('info', t('savedToast')) })
+        }
+        return
+      }
+      if (mod && !event.altKey && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setQuickJumpQuery('')
+        setQuickJumpIndex(0)
+        setQuickJumpOpen(open => !open)
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [chapters, chooseChapter, notify, save, t, writable])
 
   // ---- 右键菜单与 AI ----
   const onEditorContextMenu = useCallback(event => {
@@ -3250,12 +4082,16 @@ function Workbench({ call, t, appearance }) {
     setAiInitialMode(initialMode ?? null)
     setAiOpen(true)
     setContextMenu(null)
+    // 如果模型目录已加载，直接复用（避免每次打开抽屉都重复全量扫描）。
+    if (aiInfo && aiCatalogRef.current.length > 0 && !aiInfoLoading) return
     const sequence = ++aiInfoSequence.current
     setAiInfoLoading(true)
     void call('aiInfo', aiModelKey ? { modelKey: aiModelKey } : {}).then(next => {
       if (sequence === aiInfoSequence.current) {
-        setAiInfo(next)
-        setAiModelKey(current => current || next?.model || '')
+        if (!next.catalogSkipped && Array.isArray(next.models)) aiCatalogRef.current = next.models
+        const merged = next.catalogSkipped ? { ...next, models: aiCatalogRef.current } : next
+        setAiInfo(merged)
+        setAiModelKey(current => current || merged?.model || '')
       }
     }).catch(cause => {
       if (sequence === aiInfoSequence.current) {
@@ -3265,7 +4101,7 @@ function Workbench({ call, t, appearance }) {
     }).finally(() => {
       if (sequence === aiInfoSequence.current) setAiInfoLoading(false)
     })
-  }, [call, notify, aiModelKey])
+  }, [call, notify, aiModelKey, aiInfo, aiInfoLoading])
 
   // AI 写回后给一次「撤销」出口：记住写回前的正文与所属章节。
   const showUndo = useCallback((previous, appliedChapterId, messageKey) => {
@@ -3297,21 +4133,27 @@ function Workbench({ call, t, appearance }) {
     }).catch(cause => notify('error', causeText(cause)))
   }, [call, notify])
 
+  const reportSaveLockRef = useRef(false)
   const applyAi = useCallback(async ({ mode, modeLabel, text, rewrite, report, selection, sourceNovelId, sourceChapterId }) => {
-    if (!writable || transitionRef.current || sourceNovelId !== novelId || sourceChapterId !== chapterIdRef.current) { notify('error', t('aiSourceChanged')); return }
+    if (!writable || conflict !== null || transitionRef.current || sourceNovelId !== novelId || sourceChapterId !== chapterIdRef.current) { notify('error', t('aiSourceChanged')); return }
     const result = String(text ?? '').trim()
     if (!result) return
     if (report) {
+      if (reportSaveLockRef.current) return
+      reportSaveLockRef.current = true
       try {
-        await call('createOutline', {
+        const created = await call('createOutline', {
           novelId,
           chapterId: mode === 'outline' ? chapterId : null,
           title: `AI ${t('aiOutlineTitle')} · ${new Date().toLocaleDateString()}`,
           content: result,
         })
+        if (Array.isArray(created?.outline)) setOutlines(created.outline)
         notify('info', t('aiSavedOutline'))
       } catch (cause) {
         notify('error', causeText(cause))
+      } finally {
+        reportSaveLockRef.current = false
       }
       return
     }
@@ -3323,7 +4165,8 @@ function Workbench({ call, t, appearance }) {
       }
       const next = `${current.slice(0, selection.from)}${result}${current.slice(selection.to)}`
       editDraft(next)
-      recordAiRevision(result, modeLabel)
+      // 保存应用后的完整章节正文，避免从版本历史恢复时把整章覆写成片段。
+      recordAiRevision(next, modeLabel)
       setAiOpen(false)
       setAiSelection(null)
       showUndo(current, chapterIdRef.current, 'aiAppliedSelection')
@@ -3332,10 +4175,10 @@ function Workbench({ call, t, appearance }) {
     const current = draftRef.current
     const next = rewrite === false ? `${current}${current ? '\n' : ''}${result}` : result
     editDraft(next)
-    recordAiRevision(result, modeLabel)
+    recordAiRevision(next, modeLabel)
     setAiOpen(false)
     showUndo(current, chapterIdRef.current, 'aiAppliedHint')
-  }, [call, chapterId, editDraft, novelId, notify, recordAiRevision, showUndo, t, writable])
+  }, [call, chapterId, conflict, editDraft, novelId, notify, recordAiRevision, showUndo, t, writable])
 
   const copySelection = useCallback(async () => {
     if (!contextMenu) return
@@ -3348,16 +4191,21 @@ function Workbench({ call, t, appearance }) {
   }, [contextMenu, notify])
 
   const cutSelection = useCallback(async () => {
-    if (!contextMenu) return
+    if (!contextMenu || !writable || conflict !== null || transitionRef.current) return
+    const current = draftRef.current
+    if (current.slice(contextMenu.from, contextMenu.to) !== contextMenu.text) {
+      notify('error', t('aiSelectionStale'))
+      setContextMenu(null)
+      return
+    }
     try {
       await navigator.clipboard.writeText(contextMenu.text)
-      const current = draftRef.current
       editDraft(`${current.slice(0, contextMenu.from)}${current.slice(contextMenu.to)}`)
       setContextMenu(null)
     } catch (cause) {
       notify('error', causeText(cause))
     }
-  }, [contextMenu, editDraft, notify])
+  }, [conflict, contextMenu, editDraft, notify, t, writable])
 
   // ---- 渲染 ----
   const activeNovel = novels.find(row => row.id === novelId) ?? null
@@ -3367,13 +4215,43 @@ function Workbench({ call, t, appearance }) {
   // 今日新增：以当天第一次看到的作品总字数为基线，只存在本机。
   useEffect(() => {
     const key = dailyKey(status?.dbPath ? JSON.stringify([status.dbPath, status.user?.id ?? null]) : null, novelId)
-    const words = activeNovel?.wordCount ?? 0
     if (!key) { setDailyBase(0); return }
+    // activeNovel 尚未到达时不要写入 baseline: 0，避免把全书总字数误记为今日新增。
+    if (!activeNovel) return
+    const words = activeNovel.wordCount ?? 0
     let storage = null
     try { storage = globalThis.localStorage ?? null } catch { storage = null }
     setDailyBase(resolveDailyBaseline({ storage, key, words }).baseline)
-  }, [status?.dbPath, status?.user?.id, novelId, activeNovel?.wordCount])
+  }, [status?.dbPath, status?.user?.id, novelId, activeNovel])
   const wordCount = draft.length
+  const proseStats = useMemo(() => countProseStats(draft), [draft])
+  const todayGain = dailyDelta(activeNovel?.wordCount ?? 0, dailyBase)
+  const dailyGoal = Number(appearance?.typography?.dailyGoal ?? 2000)
+  const resolvedGenreProfile = useMemo(
+    () => resolveGenreProfile(extras?.genreProfile ?? 'auto', activeNovel?.genre ?? '', extras?.customStateLabels ?? null),
+    [extras?.genreProfile, activeNovel?.genre, extras?.customStateLabels],
+  )
+  useEffect(() => {
+    if (dailyGoal <= 0 || todayGain < dailyGoal || !novelId) return
+    const dayKey = `${novelId}:${new Date().toISOString().slice(0, 10)}`
+    if (goalCelebratedRef.current === dayKey) return
+    goalCelebratedRef.current = dayKey
+    const msg = (resolvedGenreProfile?.goalDoneMessage || '今天写下了 {n} 字，辛苦了。').replace('{n}', formatWords(todayGain))
+    notify('info', msg)
+  }, [dailyGoal, todayGain, novelId, resolvedGenreProfile, notify])
+  const quickJumpList = useMemo(() => {
+    const q = quickJumpQuery.trim().toLowerCase()
+    if (!q) return chapters
+    return chapters.filter((row, idx) => String(row.title ?? '').toLowerCase().includes(q) || String(idx + 1).includes(q))
+  }, [chapters, quickJumpQuery])
+  const openForeshadows = useMemo(() => {
+    try {
+      const raw = refWriterState?.foreshadowing
+      const list = raw ? JSON.parse(raw) : []
+      if (!Array.isArray(list)) return []
+      return list.filter(item => typeof item === 'string' || item?.status !== 'resolved')
+    } catch { return [] }
+  }, [refWriterState])
   const editable = writable && !transitioning && conflict === null && chapter !== null
   const saveLabel = saveState === 'saving'
     ? t('saving')
@@ -3398,6 +4276,7 @@ function Workbench({ call, t, appearance }) {
     if (!query) return chapters
     return chapters.filter(row => String(row.title ?? '').toLowerCase().includes(query))
   }, [chapters, chapterQuery])
+  const volumeGroups = useMemo(() => groupChaptersByVolume(visibleChapters, t('ungroupedChapters')), [visibleChapters, t])
 
   const anchors = useMemo(
     () => matchOutlineAnchors(draft, outlines, outlineMarkers, chapterId),
@@ -3452,7 +4331,7 @@ function Workbench({ call, t, appearance }) {
     }
     editor.focus()
     editor.setSelectionRange(pos, pos + anchor.marker.length)
-    editor.scrollTop = Math.max(0, (text.length ? pos / text.length : 0) * editor.scrollHeight - editor.clientHeight / 2)
+    scrollTextareaToIndex(editor, pos)
   }
 
   const saveMarker = () => {
@@ -3533,6 +4412,75 @@ function Workbench({ call, t, appearance }) {
           >
             {chapterStatusOptions(chapter.status).map(option => <option key={option} value={option}>{option}</option>)}
           </select>
+        </Field>
+        {volumesList.length > 0 && (
+          <Field label={t('chapterVolume')}>
+            <select
+              className="qibi-select"
+              value={chapterDialog.form.volumeId}
+              onChange={event => setChapterDialog(current => (current ? { ...current, form: { ...current.form, volumeId: event.target.value } } : current))}
+            >
+              <option value="">{t('ungroupedChapters')}</option>
+              {volumesList.map(vol => <option key={vol.id} value={vol.id}>{vol.title}</option>)}
+            </select>
+          </Field>
+        )}
+        <Field label={t('chapterMood')}>
+          <div className="qibi-mood-chips">
+            <button
+              type="button"
+              className={`qibi-chip-btn${!chapterDialog.form.mood ? ' on' : ''}`}
+              onClick={() => setChapterDialog(current => (current ? { ...current, form: { ...current.form, mood: '' } } : current))}
+            >{t('chapterMoodNone')}</button>
+            {MOOD_OPTIONS.map(m => (
+              <button
+                key={m.id}
+                type="button"
+                className={`qibi-chip-btn${chapterDialog.form.mood === m.id ? ' on' : ''}`}
+                style={chapterDialog.form.mood === m.id ? { borderColor: m.color, color: m.color } : undefined}
+                onClick={() => setChapterDialog(current => (current ? { ...current, form: { ...current.form, mood: m.id } } : current))}
+              >{m.label}</button>
+            ))}
+            {(Array.isArray(extras?.customMoods) ? extras.customMoods : []).map(tag => (
+              <button
+                key={`custom-${tag}`}
+                type="button"
+                className={`qibi-chip-btn${chapterDialog.form.mood === tag ? ' on' : ''}`}
+                onClick={() => setChapterDialog(current => (current ? { ...current, form: { ...current.form, mood: tag } } : current))}
+              >{tag}</button>
+            ))}
+          </div>
+          <div className="qibi-mood-custom-row">
+            <input
+              className="qibi-input"
+              placeholder="自定义标签（如：荒诞 / 失重 / 静谧）"
+              value={customMoodInput}
+              onChange={e => setCustomMoodInput(e.target.value)}
+              onKeyDown={e => {
+                if (e.key !== 'Enter') return
+                e.preventDefault()
+                const tag = customMoodInput.trim().slice(0, 16)
+                if (!tag) return
+                const prev = Array.isArray(extras?.customMoods) ? extras.customMoods : []
+                if (!prev.includes(tag)) void saveExtras({ customMoods: [...prev, tag] })
+                setChapterDialog(current => (current ? { ...current, form: { ...current.form, mood: tag } } : current))
+                setCustomMoodInput('')
+              }}
+            />
+            <button
+              type="button"
+              className="qibi-btn small"
+              disabled={!customMoodInput.trim()}
+              onClick={() => {
+                const tag = customMoodInput.trim().slice(0, 16)
+                if (!tag) return
+                const prev = Array.isArray(extras?.customMoods) ? extras.customMoods : []
+                if (!prev.includes(tag)) void saveExtras({ customMoods: [...prev, tag] })
+                setChapterDialog(current => (current ? { ...current, form: { ...current.form, mood: tag } } : current))
+                setCustomMoodInput('')
+              }}
+            >+ 添加</button>
+          </div>
         </Field>
         {continuity.enabled && <span className="qibi-sub">{t('continuityOrganizerPublishEnabled')}</span>}
       </div>
@@ -3632,28 +4580,181 @@ function Workbench({ call, t, appearance }) {
     )
   }
 
+  const renderChapterButton = row => {
+    const rawMood = extras?.moods?.[String(row.id)]
+    const builtInMood = rawMood ? moodById(rawMood) : null
+    const moodLabel = builtInMood ? builtInMood.label : (rawMood || '')
+    const moodColor = builtInMood ? builtInMood.color : 'var(--dsw-alias-brand-primary)'
+    return (
+      <button
+        key={row.id}
+        type="button"
+        className={`qibi-chapter${row.id === chapterId ? ' active' : ''}`}
+        onClick={() => { void chooseChapter(row.id) }}
+        onContextMenu={event => {
+          event.preventDefault()
+          event.stopPropagation()
+          setChapterContext({ x: event.clientX, y: event.clientY, chapter: row })
+        }}
+      >
+        <span className={`qibi-dot ${chapterDotClass(row.status)}`} title={row.status || t('statusDraft')} />
+        <span className="qibi-chapter-name">{row.title}</span>
+        {moodLabel && <span className="qibi-mood-dot" title={moodLabel} style={{ color: moodColor }}>{moodLabel}</span>}
+        <span className="qibi-chapter-words">{formatWords(row.wordCount)}</span>
+      </button>
+    )
+  }
+
+  const currentChapterOutlines = outlines.filter(row => row.chapterId === chapterId)
+  const hasHints = cast.length > 0 || anchors.length > 0
+
   return (
     <div className={`qibi-root${zen ? ' zen' : ''}`}>
+      {zen && (
+        <div className="qibi-zen-float" role="toolbar" aria-label={t('zen')}>
+          <span className={`qibi-chip save-pill${saveState === 'error' ? ' error' : dirty ? ' unsaved' : saveState === 'saved' ? ' saved' : ''}`}>
+            {saveLabel || t('zenSaved')}
+          </span>
+          <span className="qibi-sub">{formatWords(proseStats.charsNoSpace)} {t('statusPureWords')}</span>
+          {aiInfo?.available && (
+            <button type="button" className="qibi-btn small primary" onClick={() => openAi(null)}>
+              <IconSparkles size={13} />{t('aiButton')}
+            </button>
+          )}
+          <button type="button" className="qibi-btn small" onClick={() => setZen(false)} title={t('zenHint')}>
+            <IconFocusExit size={13} />{t('zenOff')}
+          </button>
+        </div>
+      )}
+
       <div className="qibi-bar">
-        <span className="qibi-title">{t('panel')}</span>
-        <span className="qibi-sub">{activeNovel ? `《${activeNovel.title}》· ${activeNovel.chapterCount} ${t('chapters')} · ${formatWords(activeNovel.wordCount)} ${t('words')}` : ''}</span>
-        <span className="qibi-spacer" />
-        {dailyDelta(activeNovel?.wordCount ?? 0, dailyBase) > 0 && <span className="qibi-chip" title={t('todayWordsHint')}>{t('todayWords')} +{formatWords(dailyDelta(activeNovel?.wordCount ?? 0, dailyBase))}</span>}
-        <ThemeButton appearance={appearance} t={t} />
-        <button type="button" className="qibi-btn small" onClick={async () => { if (await guardDirty()) setDataSettingsOpen(true) }}>{t('dataSettingsOpen')}</button>
-        <button type="button" className="qibi-btn small" disabled={!activeNovel} onClick={openNovelEdit}>{t('novelSettings')}</button>
-        <button
-          type="button"
-          className="qibi-chip"
-          aria-pressed={writable}
-          onClick={() => void toggleWritable()}
-          disabled={!status?.configWritable}
-          title={status?.configWritable ? t('writeToggleHint') : 'config.allowWrite = false'}
-        >
-          <span className={`qibi-chip-dot${writable ? ' on' : ''}`} />
-          {writable ? t('writeOn') : t('writeOff')}
-        </button>
-        <button type="button" className="qibi-btn small" onClick={() => void reload()}>{t('reload')}</button>
+        <div className="qibi-bar-left">
+          <button
+            type="button"
+            className="qibi-btn small ghost icon-only"
+            onClick={() => setSideCollapsed(value => !value)}
+            title={t('toggleSidebar')}
+            aria-label={t('toggleSidebar')}
+            aria-pressed={!sideCollapsed}
+          ><IconSidebar size={15} /></button>
+
+          <div className="qibi-novel-switcher-wrap" onClick={event => event.stopPropagation()}>
+            <button
+              type="button"
+              className="qibi-novel-switcher"
+              aria-haspopup="menu"
+              aria-expanded={novelMenuOpen}
+              onClick={() => { setGlobalMenuOpen(false); setNovelMenuOpen(value => !value) }}
+              title={activeNovel ? `${activeNovel.title} · ${activeNovel.chapterCount} ${t('chapters')} · ${formatWords(activeNovel.wordCount)} ${t('words')}` : t('switchNovel')}
+            >
+              <IconBook size={14} />
+              <span className="qibi-novel-switcher-title">{activeNovel ? activeNovel.title : t('panel')}</span>
+              <IconChevronDown size={13} />
+            </button>
+            {novelMenuOpen && (
+              <div className="qibi-novel-popover" role="menu">
+                <input
+                  className="qibi-input"
+                  value={novelQuery}
+                  placeholder={t('filterNovels')}
+                  autoFocus
+                  onChange={event => setNovelQuery(event.target.value)}
+                  onKeyDown={event => { if (event.key === 'Escape') { setNovelQuery(''); setNovelMenuOpen(false) } }}
+                />
+                <div className="qibi-novel-popover-list">
+                  {visibleNovels.length === 0 && <div className="qibi-side-note">{t('noMatch')}</div>}
+                  {visibleNovels.map(novel => (
+                    <button
+                      key={novel.id}
+                      type="button"
+                      className={`qibi-novel${novel.id === novelId ? ' active' : ''}`}
+                      onClick={() => { setNovelMenuOpen(false); void chooseNovel(novel.id) }}
+                    >
+                      <span className="qibi-novel-name">《{novel.title}》</span>
+                      <span className="qibi-novel-meta">{novel.genre} · {novel.chapterCount} {t('chapters')} · {formatWords(novel.wordCount)} {t('words')}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="qibi-novel-popover-actions">
+                  <button type="button" className="qibi-btn small" disabled={!writable} onClick={() => { setNovelMenuOpen(false); openNovelCreate() }}>
+                    <IconPlus size={12} />{t('newNovel')}
+                  </button>
+                  <span className="qibi-spacer" />
+                  <button type="button" className="qibi-btn small ghost" disabled={!activeNovel} onClick={() => { setNovelMenuOpen(false); openNovelEdit() }}>
+                    <IconSettings size={13} />{t('novelSettings')}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="qibi-bar-center">
+          {chapter ? (
+            <>
+              <span className="qibi-chapter-title" title={chapter.title}>{chapter.title}</span>
+              <span className="qibi-tag" title={chapter.status || t('statusDraft')}>{chapter.status || t('statusDraft')}</span>
+              {saveLabel && (
+                <span className={`qibi-chip save-pill${saveState === 'error' ? ' error' : dirty ? ' unsaved' : saveState === 'saved' ? ' saved' : ''}`} title={chapter.updatedAt ? `${t('updatedAt')} ${chapter.updatedAt}` : undefined}>
+                  {saveLabel}
+                </span>
+              )}
+            </>
+          ) : (
+            <span className="qibi-sub">{t('noChapterSelected')}</span>
+          )}
+        </div>
+
+        <div className="qibi-bar-right">
+          {chapter && aiInfo?.available && (
+            <button type="button" className="qibi-btn small primary" onClick={() => openAi(null)}>
+              <IconSparkles size={13} />{t('aiButton')}
+            </button>
+          )}
+          <button
+            type="button"
+            className="qibi-chip"
+            aria-pressed={writable}
+            onClick={() => void toggleWritable()}
+            disabled={!status?.configWritable}
+            title={status?.configWritable ? `${writable ? t('writeOn') : t('writeOff')} · ${t('writeToggleHint')}` : 'config.allowWrite = false'}
+          >
+            <span className={`qibi-chip-dot${writable ? ' on' : ''}`} />
+            {writable ? t('writeChipShortOn') : t('writeChipShortOff')}
+          </button>
+          <ThemeButton appearance={appearance} t={t} />
+          <button type="button" className="qibi-btn small ghost" onClick={() => { setZen(value => !value); setTab('body') }} title={t('zenHint')}>
+            <IconFocus size={13} />{zen ? t('zenOff') : t('zen')}
+          </button>
+          <div className="qibi-menu-wrap" onClick={event => event.stopPropagation()}>
+            <button
+              type="button"
+              className="qibi-btn small ghost icon-only"
+              aria-haspopup="menu"
+              aria-expanded={globalMenuOpen}
+              aria-label={t('settingsMenu')}
+              title={t('settingsMenu')}
+              onClick={() => { setNovelMenuOpen(false); setGlobalMenuOpen(value => !value) }}
+            ><IconMore size={15} /></button>
+            {globalMenuOpen && (
+              <div className="qibi-menu" role="menu">
+                <button type="button" role="menuitem" onClick={() => { setGlobalMenuOpen(false); setQuickJumpQuery(''); setQuickJumpIndex(0); setQuickJumpOpen(true) }}>
+                  <IconSearch size={13} />{t('quickJump')}<span className="qibi-menu-kbd">Ctrl+K</span>
+                </button>
+                <div className="qibi-menu-sep" />
+                <button type="button" role="menuitem" disabled={!activeNovel} onClick={() => { setGlobalMenuOpen(false); openNovelEdit() }}>
+                  <IconSettings size={13} />{t('novelSettings')}
+                </button>
+                <button type="button" role="menuitem" onClick={async () => { setGlobalMenuOpen(false); if (await guardDirty()) setDataSettingsOpen(true) }}>
+                  <IconFolder size={13} />{t('dataSettingsOpen')}
+                </button>
+                <button type="button" role="menuitem" onClick={() => { setGlobalMenuOpen(false); void reload() }}>
+                  <IconRefresh size={13} />{t('reload')}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
       </div>
 
       {conflict && (
@@ -3664,8 +4765,8 @@ function Workbench({ call, t, appearance }) {
           <button
             type="button"
             className="qibi-btn small"
-            onClick={() => {
-              if (dirtyRef.current && !window.confirm(t('discardDraftConfirm'))) return
+            onClick={async () => {
+              if (dirtyRef.current && !(await confirm(t('discardDraftConfirm')))) return
               void reload({ force: true })
             }}
           >{t('reload')}</button>
@@ -3685,149 +4786,126 @@ function Workbench({ call, t, appearance }) {
               onClick={() => notice.action.onClick()}
             >{notice.action.label}</button>
           )}
-          <button type="button" className="qibi-btn small" aria-label={t('close')} onClick={() => setNotice(null)}>×</button>
+          <button type="button" className="qibi-btn small ghost icon-only" aria-label={t('close')} onClick={() => setNotice(null)}><IconClose size={13} /></button>
         </div>
       )}
 
       <div className="qibi-body">
-        <div className="qibi-side">
-          <div className="qibi-side-block novels">
-            <div className="qibi-side-head">
-              <span>{t('novels')}</span>
-              <span className="qibi-spacer" />
-              <button type="button" className="qibi-btn small" disabled={!writable} onClick={openNovelCreate} title={t('newNovel')}>＋</button>
-            </div>
-            <div className="qibi-side-search">
-              <input
-                className="qibi-input"
-                value={novelQuery}
-                placeholder={t('filterNovels')}
-                onChange={event => setNovelQuery(event.target.value)}
-                onKeyDown={event => { if (event.key === 'Escape') setNovelQuery('') }}
-              />
-            </div>
-            <div className="qibi-list">
-              {visibleNovels.length === 0 && <div className="qibi-side-note">{t('noMatch')}</div>}
-              {visibleNovels.map(novel => (
+        {!sideCollapsed && (
+          <div className="qibi-side" style={{ '--qibi-side-w': `${sideWidth}px` }}>
+            <div className="qibi-side-block chapters">
+              <div className="qibi-side-subhead">
+                <span>{t('chapters')}</span>
+                <span className="qibi-sub">{chapters.length}</span>
+                <span className="qibi-spacer" />
+                <button type="button" className="qibi-btn small ghost icon-only" onClick={() => { setQuickJumpQuery(''); setQuickJumpIndex(0); setQuickJumpOpen(true) }} title={`${t('quickJump')} (Ctrl+K)`} aria-label={t('quickJump')}><IconSearch size={13} /></button>
+                <button type="button" className="qibi-btn small ghost icon-only" onClick={locateChapter} title={t('locateChapter')} aria-label={t('locateChapter')}><IconLocate size={13} /></button>
                 <button
-                  key={novel.id}
                   type="button"
-                  className={`qibi-novel${novel.id === novelId ? ' active' : ''}`}
-                  onClick={() => { void chooseNovel(novel.id) }}
-                >
-                  <span className="qibi-novel-name">《{novel.title}》</span>
-                  <span className="qibi-novel-meta">{novel.genre} · {formatWords(novel.wordCount)} {t('words')}</span>
-                </button>
-              ))}
+                  className="qibi-btn small ghost icon-only"
+                  disabled={!writable}
+                  onClick={() => { setCreating(value => !value); setNewTitle('') }}
+                  title={t('newChapter')}
+                  aria-label={t('newChapter')}
+                ><IconPlus size={14} /></button>
+              </div>
+              <div className="qibi-side-search">
+                <input
+                  className="qibi-input"
+                  value={chapterQuery}
+                  placeholder={t('filterChapters')}
+                  onChange={event => setChapterQuery(event.target.value)}
+                  onKeyDown={event => { if (event.key === 'Escape') setChapterQuery('') }}
+                />
+              </div>
+              <div className="qibi-list">
+                {visibleChapters.length === 0 && (
+                  <div className="qibi-side-note">{chapters.length === 0 ? t('emptyChapter') : t('noMatch')}</div>
+                )}
+                {volumeGroups ? volumeGroups.map(group => {
+                  const collapsed = Boolean(collapsedVols[`${novelId}:${group.key}`])
+                  return (
+                    <div className="qibi-volume-group" key={group.key}>
+                      <button
+                        type="button"
+                        className="qibi-volume-toggle"
+                        aria-expanded={!collapsed}
+                        onClick={() => setCollapsedVols(prev => ({ ...prev, [`${novelId}:${group.key}`]: !prev[`${novelId}:${group.key}`] }))}
+                      >
+                        {collapsed ? <IconChevronRight size={12} /> : <IconChevronDown size={12} />}
+                        <span className="qibi-volume-title">{group.label}</span>
+                        <span className="qibi-volume-meta">{group.chapters.length} · {formatWords(group.words)}</span>
+                      </button>
+                      {!collapsed && <div className="qibi-volume-items">{group.chapters.map(renderChapterButton)}</div>}
+                    </div>
+                  )
+                }) : visibleChapters.map(renderChapterButton)}
+              </div>
             </div>
-          </div>
-
-          <div className="qibi-side-block chapters">
-            <div className="qibi-side-subhead">
-              <span>{t('chapters')}</span>
-              <span className="qibi-sub">{chapters.length}</span>
-              <span className="qibi-spacer" />
-              <button type="button" className="qibi-btn small" onClick={locateChapter} title={t('locateChapter')} aria-label={t('locateChapter')}>◎</button>
-              <button
-                type="button"
-                className="qibi-btn small"
-                disabled={!writable}
-                onClick={() => { setCreating(value => !value); setNewTitle('') }}
-                title={t('newChapter')}
-              >＋</button>
-            </div>
-            <div className="qibi-side-search">
-              <input
-                className="qibi-input"
-                value={chapterQuery}
-                placeholder={t('filterChapters')}
-                onChange={event => setChapterQuery(event.target.value)}
-                onKeyDown={event => { if (event.key === 'Escape') setChapterQuery('') }}
-              />
-            </div>
-            <div className="qibi-list">
-              {visibleChapters.length === 0 && (
-                <div className="qibi-side-note">{chapters.length === 0 ? t('emptyChapter') : t('noMatch')}</div>
+            {creating && novelId !== null && (
+              <div className="qibi-newrow">
+                <input
+                  autoFocus
+                  className="qibi-input"
+                  value={newTitle}
+                  placeholder={t('newChapterPrompt')}
+                  onChange={event => setNewTitle(event.target.value)}
+                  onKeyDown={event => {
+                    if (event.key === 'Enter') void createChapter()
+                    if (event.key === 'Escape') { setCreating(false); setNewTitle('') }
+                  }}
+                />
+                <button type="button" className="qibi-btn small primary icon-only" aria-label={t('create')} onClick={() => { void createChapter() }}><IconCheck size={13} /></button>
+              </div>
+            )}
+            <div className="qibi-side-foot">
+              {versionMismatch && (
+                <span className="qibi-foot-warn" role="status">
+                  {t('versionMismatch').replace('{client}', VERSION).replace('{host}', hostVersion)}
+                </span>
               )}
-              {visibleChapters.map(row => (
-                <button
-                  key={row.id}
-                  type="button"
-                  className={`qibi-chapter${row.id === chapterId ? ' active' : ''}`}
-                  onClick={() => { void chooseChapter(row.id) }}
-                >
-                  <span className={`qibi-dot${row.status === '已发布' ? ' published' : ''}`} />
-                  <span className="qibi-chapter-name">{row.title}</span>
-                  <span className="qibi-chapter-words">{formatWords(row.wordCount)}</span>
-                </button>
-              ))}
+              <div className="qibi-side-foot-row" title={status?.dataDir}>
+                <span className="qibi-side-foot-path">{status?.dataDir}</span>
+              </div>
+              <div className="qibi-side-foot-row">
+                <span className="qibi-foot-version" title={`build ${BUILD}`}>v{VERSION} · {BUILD}</span>
+                <span className="qibi-spacer" />
+                <span>{status?.user ? status.user.username : ''}</span>
+              </div>
             </div>
+            <div
+              className={`qibi-side-resizer${resizingSide ? ' dragging' : ''}`}
+              role="separator"
+              aria-orientation="vertical"
+              onPointerDown={event => { event.preventDefault(); setResizingSide(true) }}
+            />
           </div>
-          {creating && novelId !== null && (
-            <div className="qibi-newrow">
-              <input
-                autoFocus
-                className="qibi-input"
-                value={newTitle}
-                placeholder={t('newChapterPrompt')}
-                onChange={event => setNewTitle(event.target.value)}
-                onKeyDown={event => {
-                  if (event.key === 'Enter') void createChapter()
-                  if (event.key === 'Escape') { setCreating(false); setNewTitle('') }
-                }}
-              />
-              <button type="button" className="qibi-btn small primary" onClick={() => { void createChapter() }}>✓</button>
-            </div>
-          )}
-        </div>
+        )}
 
         <div className="qibi-main">
-          <div className="qibi-main-head">
-            {chapter ? (
-              <>
-                <span className="qibi-chapter-title" title={chapter.title}>{chapter.title}</span>
-                <span className="qibi-chip">{chapter.status || t('statusDraft')}</span>
-                <span className="qibi-sub">
-                  {formatWords(wordCount)} {t('words')}
-                  {saveLabel ? ` · ${saveLabel}` : ''} · {chapter.updatedAt}
-                </span>
-                <span className="qibi-spacer" />
-                {aiInfo?.available && (
-                  <button type="button" className="qibi-btn small primary" onClick={() => openAi(null)}>{t('aiButton')}</button>
-                )}
-                <button type="button" className="qibi-btn small" onClick={() => openFind(false)} title={t('findTitle')}>{t('findTitle')}</button>
-                <button type="button" className="qibi-btn small" onClick={autoFormat} title={t('formatTitle')} disabled={!draft}>{t('format')}</button>
-                <button type="button" className="qibi-btn small" onClick={removeBlankLinesAction} title={t('removeBlankLinesTitle')} disabled={!draft}>{t('removeBlankLines')}</button>
-                <button type="button" className="qibi-btn small" onClick={() => { setZen(value => !value); setTab('body') }} title={t('zenHint')}>{zen ? t('zenOff') : t('zen')}</button>
-                <div className="qibi-menu-wrap">
+          <div className="qibi-tabs" role="tablist" aria-label={t('panel')} onKeyDown={onTabKey}>
+            {TABS.map(([key, labelKey], index) => {
+              const TabIcon = TAB_ICONS[key] ?? IconFileText
+              const showSep = index > 0 && WRITE_TAB_KEYS.has(TABS[index - 1][0]) && !WRITE_TAB_KEYS.has(key)
+              return (
+                <React.Fragment key={key}>
+                  {showSep && <span className="qibi-tab-sep" aria-hidden="true" />}
                   <button
+                    id={`qibi-tab-${key}`}
                     type="button"
-                    className="qibi-btn small"
-                    aria-haspopup="menu"
-                    aria-expanded={chapterMenu}
-                    aria-label={t('more')}
-                    onClick={event => { event.stopPropagation(); setChapterMenu(value => !value) }}
-                  >⋯</button>
-                  {chapterMenu && (
-                    <div className="qibi-menu" role="menu" onClick={event => event.stopPropagation()}>
-                      <button type="button" role="menuitem" disabled={!editable} onClick={() => { setChapterMenu(false); undo(); editorRef.current?.focus() }}>{t('undo')}<span className="qibi-sub"> Ctrl+Z</span></button>
-                      <button type="button" role="menuitem" disabled={!editable} onClick={() => { setChapterMenu(false); redo(); editorRef.current?.focus() }}>{t('redo')}<span className="qibi-sub"> Ctrl+Y</span></button>
-                      <div className="qibi-menu-sep" />
-                      <button type="button" role="menuitem" disabled={!previousChapter} onClick={() => { setChapterMenu(false); if (previousChapter) void chooseChapter(previousChapter.id) }}>{t('previousChapter')}</button>
-                      <button type="button" role="menuitem" disabled={!nextChapter} onClick={() => { setChapterMenu(false); if (nextChapter) void chooseChapter(nextChapter.id) }}>{t('nextChapter')}</button>
-                      <div className="qibi-menu-sep" />
-                      <button type="button" role="menuitem" disabled={!writable} onClick={() => { setChapterMenu(false); void moveChapter('up') }}>{t('moveUp')}</button>
-                      <button type="button" role="menuitem" disabled={!writable} onClick={() => { setChapterMenu(false); void moveChapter('down') }}>{t('moveDown')}</button>
-                      <button type="button" role="menuitem" disabled={!writable} onClick={() => { setChapterMenu(false); void openChapterEdit() }}>{t('edit')}</button>
-                      <div className="qibi-menu-sep" />
-                      <button type="button" role="menuitem" className="danger" disabled={!writable} onClick={() => { setChapterMenu(false); void deleteChapter() }}>{t('delete')}</button>
-                    </div>
-                  )}
-                </div>
-              </>
-            ) : (
-              <span className="qibi-sub">{t('noChapterSelected')}</span>
-            )}
+                    role="tab"
+                    aria-selected={tab === key}
+                    aria-controls={`qibi-pane-${key}`}
+                    tabIndex={tab === key ? 0 : -1}
+                    className={`qibi-tab${tab === key ? ' active' : ''}`}
+                    onClick={() => setTab(key)}
+                  >
+                    <TabIcon size={13} />
+                    <span>{t(labelKey)}</span>
+                  </button>
+                </React.Fragment>
+              )
+            })}
           </div>
 
           {chapter && !editable && (
@@ -3836,161 +4914,382 @@ function Workbench({ call, t, appearance }) {
             </div>
           )}
 
-          <div className="qibi-tabs" role="tablist" aria-label={t('panel')} onKeyDown={onTabKey}>
-            {TABS.map(([key, labelKey]) => (
-              <button
-                key={key}
-                id={`qibi-tab-${key}`}
-                type="button"
-                role="tab"
-                aria-selected={tab === key}
-                aria-controls={`qibi-pane-${key}`}
-                tabIndex={tab === key ? 0 : -1}
-                className={`qibi-tab${tab === key ? ' active' : ''}`}
-                onClick={() => setTab(key)}
-              >{t(labelKey)}</button>
-            ))}
-          </div>
-
           <div className="qibi-tabpane" id="qibi-pane-body" role="tabpanel" aria-labelledby="qibi-tab-body" style={{ display: tab === 'body' ? 'flex' : 'none' }}>
             {chapter ? (
-              <>
-                {findOpen && (
-                  <div className="qibi-find">
-                    <input
-                      autoFocus
-                      className="qibi-input"
-                      value={findQuery}
-                      placeholder={t('findPlaceholder')}
-                      onChange={event => { setFindQuery(event.target.value); setFindIndex(0) }}
-                      onKeyDown={event => {
-                        if (event.key === 'Enter') { event.preventDefault(); findStep(event.shiftKey ? -1 : 1) }
-                        if (event.key === 'Escape') setFindOpen(false)
-                      }}
-                    />
-                    <span className="qibi-sub qibi-find-count">
-                      {findMatches.length ? `${Math.min(Math.abs(findIndex) % findMatches.length + 1, findMatches.length)}/${findMatches.length}` : '0/0'}
-                    </span>
-                    <button type="button" className="qibi-btn small" disabled={!findMatches.length} onClick={() => findStep(-1)} title={t('findPrev')}>↑</button>
-                    <button type="button" className="qibi-btn small" disabled={!findMatches.length} onClick={() => findStep(1)} title={t('findNext')}>↓</button>
-                    <input
-                      className="qibi-input"
-                      value={findReplace}
-                      placeholder={t('findReplacePlaceholder')}
-                      onChange={event => setFindReplace(event.target.value)}
-                      onKeyDown={event => { if (event.key === 'Escape') setFindOpen(false) }}
-                    />
-                    <button type="button" className="qibi-btn small" disabled={!writable || !findMatches.length} onClick={replaceOne}>{t('findReplaceOne')}</button>
-                    <button type="button" className="qibi-btn small" disabled={!writable || !findMatches.length} onClick={replaceAll}>{t('findReplaceAll')}</button>
-                    <button type="button" className="qibi-btn small" onClick={() => setFindOpen(false)}>×</button>
-                  </div>
-                )}
-                {cast.length > 0 && (
-                  <div className="qibi-cast">
-                    <span className="qibi-sub">{t('castThisChapter')}</span>
-                    {cast.map(row => (
+              <div className="qibi-desk-row">
+                <div className="qibi-desk-center">
+                  <div className="qibi-editor-toolbar">
+                    <button type="button" className="qibi-btn small ghost icon-only" disabled={!editable} onClick={() => { undo(); editorRef.current?.focus() }} title={`${t('undo')} (Ctrl+Z)`} aria-label={t('undo')}><IconUndo size={14} /></button>
+                    <button type="button" className="qibi-btn small ghost icon-only" disabled={!editable} onClick={() => { redo(); editorRef.current?.focus() }} title={`${t('redo')} (Ctrl+Y)`} aria-label={t('redo')}><IconRedo size={14} /></button>
+                    <span className="qibi-editor-toolbar-sep" aria-hidden="true" />
+                    <button type="button" className="qibi-btn small ghost" onClick={() => openFind(false)} title={`${t('findTitle')} (Ctrl+F)`}><IconSearch size={13} />{t('findTitle')}</button>
+                    <button type="button" className="qibi-btn small ghost" onClick={autoFormat} title={t('formatTitle')} disabled={!editable || !draft}><IconFormat size={13} />{t('format')}</button>
+                    <button type="button" className="qibi-btn small ghost" onClick={removeBlankLinesAction} title={t('removeBlankLinesTitle')} disabled={!editable || !draft}><IconTrimLines size={13} />{t('removeBlankLines')}</button>
+                    <button type="button" className="qibi-btn small ghost" onClick={convertQuotesAction} title={t('smartQuotesTitle')} disabled={!editable || !draft}><IconQuote size={13} />{t('smartQuotes')}</button>
+                    <button type="button" className="qibi-btn small ghost" onClick={() => setShareOpen(true)} title={t('exportShareCard')} disabled={!draft}><IconShare size={13} /></button>
+                    <span className="qibi-spacer" />
+                    {hasHints && (
                       <button
                         type="button"
-                        key={row.id}
-                        className="qibi-chip"
-                        disabled={!editable}
-                        title={row.alias ? `${row.name} · ${row.alias}` : row.name}
-                        onClick={() => insertCastName(row.name)}
-                      >{row.name} ×{row.count}</button>
-                    ))}
+                        className={`qibi-btn small ghost${hintsOpen ? ' active' : ''}`}
+                        aria-pressed={hintsOpen}
+                        onClick={() => setHintsOpen(value => !value)}
+                      >{t('castHintsToggle')}</button>
+                    )}
+                    <button
+                      type="button"
+                      className={`qibi-btn small ghost${refDockOpen ? ' active' : ''}`}
+                      aria-pressed={refDockOpen}
+                      onClick={() => setRefDockOpen(value => !value)}
+                      title={t('refDockTitle')}
+                    ><IconPanelRight size={13} />{t('refDockOpen')}</button>
+                    <div className="qibi-menu-wrap">
+                      <button
+                        type="button"
+                        className="qibi-btn small ghost icon-only"
+                        aria-haspopup="menu"
+                        aria-expanded={chapterMenu}
+                        aria-label={t('more')}
+                        title={t('more')}
+                        onClick={event => { event.stopPropagation(); setChapterMenu(value => !value) }}
+                      ><IconMore size={14} /></button>
+                      {chapterMenu && (
+                        <div className="qibi-menu" role="menu" onClick={event => event.stopPropagation()}>
+                          <button type="button" role="menuitem" disabled={!previousChapter} onClick={() => { setChapterMenu(false); if (previousChapter) void chooseChapter(previousChapter.id) }}><IconArrowUp size={13} />{t('previousChapter')}<span className="qibi-menu-kbd">Alt+↑</span></button>
+                          <button type="button" role="menuitem" disabled={!nextChapter} onClick={() => { setChapterMenu(false); if (nextChapter) void chooseChapter(nextChapter.id) }}><IconArrowDown size={13} />{t('nextChapter')}<span className="qibi-menu-kbd">Alt+↓</span></button>
+                          <div className="qibi-menu-sep" />
+                          <button type="button" role="menuitem" disabled={!writable} onClick={() => { setChapterMenu(false); void moveChapter('up') }}>{t('moveUp')}</button>
+                          <button type="button" role="menuitem" disabled={!writable} onClick={() => { setChapterMenu(false); void moveChapter('down') }}>{t('moveDown')}</button>
+                          <button type="button" role="menuitem" disabled={!writable} onClick={() => { setChapterMenu(false); void openChapterEdit() }}><IconEdit size={13} />{t('edit')}</button>
+                          <div className="qibi-menu-sep" />
+                          <button type="button" role="menuitem" className="danger" disabled={!writable} onClick={() => { setChapterMenu(false); void deleteChapter() }}><IconTrash size={13} />{t('delete')}</button>
+                        </div>
+                      )}
+                    </div>
                   </div>
-                )}
-                {anchors.length > 0 && (
-                  <div className="qibi-anchors">
-                    <span className="qibi-sub">{t('outlineAnchors')}</span>
-                    {anchors.map(anchor => (
-                      markerEditing?.id === anchor.id ? (
-                        <span className="qibi-anchor-form" key={anchor.id}>
-                          <input
-                            autoFocus
-                            className="qibi-input"
-                            value={markerEditing.value}
-                            placeholder={anchor.title.slice(0, 8) || t('anchorPlaceholder')}
-                            onChange={event => setMarkerEditing({ id: anchor.id, value: event.target.value })}
-                            onKeyDown={event => {
-                              if (event.key === 'Enter') saveMarker()
-                              if (event.key === 'Escape') setMarkerEditing(null)
-                            }}
-                          />
-                          <button type="button" className="qibi-btn small primary" onClick={saveMarker}>✓</button>
-                          <button type="button" className="qibi-btn small" aria-label={t('cancel')} onClick={() => setMarkerEditing(null)}>×</button>
-                        </span>
-                      ) : (
-                        <span className="qibi-anchor" key={anchor.id}>
-                          <button
-                            type="button"
-                            className={`qibi-chip${anchor.done ? ' done' : ''}`}
-                            title={anchor.done ? t('anchorDoneHint') : t('anchorTodoHint')}
-                            onClick={() => jumpToAnchor(anchor)}
-                          >
-                            <span className={`qibi-dot${anchor.done ? ' published' : ''}`} />
-                            {anchor.title || anchor.marker || `#${anchor.id}`}
-                          </button>
-                          <button
-                            type="button"
-                            className="qibi-anchor-edit"
-                            title={t('anchorSet')}
-                            aria-label={t('anchorSet')}
-                            onClick={() => setMarkerEditing({ id: anchor.id, value: anchor.custom ? anchor.marker : '' })}
-                          >✎</button>
-                        </span>
-                      )
-                    ))}
+
+                  {findOpen && (
+                    <div className="qibi-find">
+                      <input
+                        autoFocus
+                        className="qibi-input"
+                        value={findQuery}
+                        placeholder={t('findPlaceholder')}
+                        onChange={event => { setFindQuery(event.target.value); setFindIndex(0) }}
+                        onKeyDown={event => {
+                          if (event.key === 'Enter') { event.preventDefault(); findStep(event.shiftKey ? -1 : 1) }
+                          if (event.key === 'Escape') setFindOpen(false)
+                        }}
+                      />
+                      <button type="button" className={`qibi-find-opt${findCase ? ' active' : ''}`} aria-pressed={findCase} title={t('findCaseSensitive')} onClick={() => { setFindCase(v => !v); setFindIndex(0) }}>Aa</button>
+                      <button type="button" className={`qibi-find-opt${findRegex ? ' active' : ''}`} aria-pressed={findRegex} title={t('findRegex')} onClick={() => { setFindRegex(v => !v); setFindIndex(0) }}>.*</button>
+                      <span className={`qibi-sub qibi-find-count${findState.error ? ' qibi-error-text' : ''}`} title={findState.error || (findState.overflow ? t('findOverflow').replace('{n}', String(FIND_LIMIT)) : undefined)}>
+                        {findState.error
+                          ? '!'
+                          : findMatches.length
+                            ? `${Math.min(Math.abs(findIndex) % findMatches.length + 1, findMatches.length)}/${findMatches.length}${findState.overflow ? '+' : ''}`
+                            : '0/0'}
+                      </span>
+                      <button type="button" className="qibi-btn small ghost icon-only" disabled={!findMatches.length} onClick={() => findStep(-1)} title={t('findPrev')}><IconArrowUp size={13} /></button>
+                      <button type="button" className="qibi-btn small ghost icon-only" disabled={!findMatches.length} onClick={() => findStep(1)} title={t('findNext')}><IconArrowDown size={13} /></button>
+                      <input
+                        ref={findReplaceRef}
+                        className="qibi-input"
+                        value={findReplace}
+                        placeholder={t('findReplacePlaceholder')}
+                        onChange={event => setFindReplace(event.target.value)}
+                        onKeyDown={event => { if (event.key === 'Escape') setFindOpen(false) }}
+                      />
+                      <button type="button" className="qibi-btn small" disabled={!editable || !findMatches.length} onClick={replaceOne}>{t('findReplaceOne')}</button>
+                      <button type="button" className="qibi-btn small" disabled={!editable || !findMatches.length} onClick={replaceAll}>{t('findReplaceAll')}</button>
+                      <button type="button" className="qibi-btn small ghost icon-only" aria-label={t('close')} onClick={() => setFindOpen(false)}><IconClose size={13} /></button>
+                    </div>
+                  )}
+
+                  {hintsOpen && hasHints && (
+                    <div className="qibi-hints-strip">
+                      {cast.length > 0 && (
+                        <div className="qibi-hints-group">
+                          <span className="qibi-sub">{t('castThisChapter')}</span>
+                          {cast.map(row => (
+                            <button
+                              type="button"
+                              key={row.id}
+                              className="qibi-chip"
+                              disabled={!editable}
+                              title={row.alias ? `${row.name} · ${row.alias}` : row.name}
+                              onClick={() => insertCastName(row.name)}
+                            >{row.name} ×{row.count}</button>
+                          ))}
+                        </div>
+                      )}
+                      {anchors.length > 0 && (
+                        <div className="qibi-hints-group">
+                          <span className="qibi-sub">{t('outlineAnchors')}</span>
+                          {anchors.map(anchor => (
+                            markerEditing?.id === anchor.id ? (
+                              <span className="qibi-anchor-form" key={anchor.id}>
+                                <input
+                                  autoFocus
+                                  className="qibi-input"
+                                  value={markerEditing.value}
+                                  placeholder={anchor.title.slice(0, 8) || t('anchorPlaceholder')}
+                                  onChange={event => setMarkerEditing({ id: anchor.id, value: event.target.value })}
+                                  onKeyDown={event => {
+                                    if (event.key === 'Enter') saveMarker()
+                                    if (event.key === 'Escape') setMarkerEditing(null)
+                                  }}
+                                />
+                                <button type="button" className="qibi-btn small primary icon-only" aria-label={t('save')} onClick={saveMarker}><IconCheck size={12} /></button>
+                                <button type="button" className="qibi-btn small ghost icon-only" aria-label={t('cancel')} onClick={() => setMarkerEditing(null)}><IconClose size={12} /></button>
+                              </span>
+                            ) : (
+                              <span className="qibi-anchor" key={anchor.id}>
+                                <button
+                                  type="button"
+                                  className={`qibi-chip${anchor.done ? ' done' : ''}`}
+                                  title={anchor.done ? t('anchorDoneHint') : t('anchorTodoHint')}
+                                  onClick={() => jumpToAnchor(anchor)}
+                                >
+                                  <span className={`qibi-dot${anchor.done ? ' published' : ''}`} />
+                                  {anchor.title || anchor.marker || `#${anchor.id}`}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="qibi-anchor-edit"
+                                  title={t('anchorSet')}
+                                  aria-label={t('anchorSet')}
+                                  onClick={() => setMarkerEditing({ id: anchor.id, value: anchor.custom ? anchor.marker : '' })}
+                                ><IconEdit size={11} /></button>
+                              </span>
+                            )
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="qibi-editor-wrap">
+                    <div className="qibi-paper">
+                      <textarea
+                        ref={editorRef}
+                        className="qibi-editor"
+                        value={draft}
+                        readOnly={!editable}
+                        spellCheck={false}
+                        placeholder={t('emptyBody')}
+                        onSelect={event => {
+                          const el = event.currentTarget
+                          const sel = el.selectionStart !== el.selectionEnd
+                            ? el.value.slice(el.selectionStart, el.selectionEnd).replace(/\s/g, '').length
+                            : 0
+                          setSelectedLen(sel)
+                        }}
+                        onChange={event => {
+                          if (transitionRef.current) return
+                          const next = event.target.value
+                          pushTypingHistory(historyRef.current, draftRef.current, next, Date.now())
+                          draftRef.current = next
+                          setDraft(next)
+                          dirtyRef.current = next !== (chapterRef.current?.content ?? '')
+                          setDirty(dirtyRef.current)
+                          if (appearance?.typography?.typewriterScroll) {
+                            const el = event.currentTarget
+                            requestAnimationFrame(() => scrollTextareaToIndex(el, el.selectionStart ?? next.length))
+                          }
+                        }}
+                        onBlur={() => { if (dirtyRef.current && !conflict) void save() }}
+                        onContextMenu={onEditorContextMenu}
+                        onKeyDown={event => {
+                          const mod = event.ctrlKey || event.metaKey
+                          if (mod && !event.altKey) {
+                            const key = event.key.toLowerCase()
+                            if (key === 'z') {
+                              event.preventDefault()
+                              if (event.shiftKey) redo()
+                              else undo()
+                              return
+                            }
+                            if (key === 'y') {
+                              event.preventDefault()
+                              redo()
+                              return
+                            }
+                          }
+                          if (mod && (event.key === 'f' || event.key === 'F')) {
+                            event.preventDefault()
+                            openFind(false)
+                          } else if (mod && (event.key === 'h' || event.key === 'H')) {
+                            event.preventDefault()
+                            openFind(true)
+                          } else if (event.key === 'Escape' && findOpen) {
+                            setFindOpen(false)
+                          }
+                        }}
+                      />
+                    </div>
                   </div>
-                )}
-                <div className="qibi-editor-wrap">
-                  <textarea
-                    ref={editorRef}
-                    className="qibi-editor"
-                    value={draft}
-                    readOnly={!editable}
-                    spellCheck={false}
-                    placeholder={t('emptyBody')}
-                    onChange={event => {
-                      if (transitionRef.current) return
-                      const next = event.target.value
-                      pushTypingHistory(historyRef.current, draftRef.current, next, Date.now())
-                      draftRef.current = next
-                      setDraft(next)
-                      dirtyRef.current = next !== (chapterRef.current?.content ?? '')
-                      setDirty(dirtyRef.current)
-                    }}
-                    onBlur={() => { if (dirtyRef.current && !conflict) void save() }}
-                    onContextMenu={onEditorContextMenu}
-                    onKeyDown={event => {
-                      const mod = event.ctrlKey || event.metaKey
-                      if (mod && !event.altKey) {
-                        const key = event.key.toLowerCase()
-                        if (key === 'z') {
-                          event.preventDefault()
-                          if (event.shiftKey) redo()
-                          else undo()
-                          return
-                        }
-                        if (key === 'y') {
-                          event.preventDefault()
-                          redo()
-                          return
-                        }
-                      }
-                      if (mod && (event.key === 'f' || event.key === 'F')) {
-                        event.preventDefault()
-                        openFind(false)
-                      } else if (mod && (event.key === 'h' || event.key === 'H')) {
-                        event.preventDefault()
-                        openFind(true)
-                      } else if (event.key === 'Escape' && findOpen) {
-                        setFindOpen(false)
-                      }
-                    }}
-                  />
+
+                  <div className="qibi-editor-status">
+                    <span>{formatWords(proseStats.charsNoSpace)} {t('statusPureWords')}</span>
+                    <span title={t('statusTotalWords')}>{formatWords(wordCount)} {t('statusTotalWords')}</span>
+                    {proseStats.readMinutes > 0 && <span>{t('statusReadMin').replace('{n}', String(proseStats.readMinutes))}</span>}
+                    {selectedLen > 0 && <span className="qibi-tag">{t('statusSelected').replace('{n}', formatWords(selectedLen))}</span>}
+                    <span className="qibi-spacer" />
+                    {dailyGoal > 0 ? (
+                      <span className="qibi-goal-wrap" title={t('todayWordsHint')}>
+                        <span>{t('statusGoal').replace('{n}', formatWords(todayGain)).replace('{goal}', formatWords(dailyGoal))}</span>
+                        <span className="qibi-goal-bar" aria-hidden="true">
+                          <span className="qibi-goal-fill" style={{ width: `${Math.min(100, Math.round((todayGain / dailyGoal) * 100))}%` }} />
+                        </span>
+                      </span>
+                    ) : todayGain > 0 ? (
+                      <span title={t('todayWordsHint')}>{t('todayWords')} +{formatWords(todayGain)}</span>
+                    ) : null}
+                    {chapter.updatedAt && <span>{chapter.updatedAt}</span>}
+                  </div>
                 </div>
-              </>
+
+                {refDockOpen && !aiOpen && (
+                  <aside className="qibi-ref-dock" aria-label={t('refDockTitle')}>
+                    <div className="qibi-ref-head">
+                      <div className="qibi-ref-tabs" role="tablist">
+                        {[['outline', 'refOutline'], ['cast', 'refCast'], ['foreshadow', 'refForeshadow'], ['notes', 'refNotes'], ['health', 'refHealth']].map(([k, lk]) => (
+                          <button key={k} type="button" role="tab" aria-selected={refDockTab === k} className={`qibi-ref-tab${refDockTab === k ? ' active' : ''}`} onClick={() => setRefDockTab(k)}>{t(lk)}</button>
+                        ))}
+                      </div>
+                      <button type="button" className="qibi-btn small ghost icon-only" aria-label={t('close')} onClick={() => setRefDockOpen(false)}><IconClose size={13} /></button>
+                    </div>
+                    <div className="qibi-ref-body">
+                      {refDockTab === 'outline' && (
+                        currentChapterOutlines.length === 0
+                          ? <div className="qibi-sub">{t('refNoOutline')}</div>
+                          : currentChapterOutlines.map(item => (
+                            <div className="qibi-card" key={item.id}>
+                              <h4>{item.title || t('untitled')}</h4>
+                              <div className="qibi-ref-prose">{item.content}</div>
+                            </div>
+                          ))
+                      )}
+                      {refDockTab === 'cast' && (
+                        cast.length === 0
+                          ? <div className="qibi-sub">{t('refNoCast')}</div>
+                          : cast.map(hit => {
+                            const full = characters.find(row => row.id === hit.id) ?? hit
+                            return (
+                              <div className="qibi-card" key={full.id}>
+                                <div className="qibi-row">
+                                  <h4>{full.name}</h4>
+                                  <span className="qibi-spacer" />
+                                  <span className="qibi-tag">×{hit.count}</span>
+                                </div>
+                                {full.role && <p>{full.role}</p>}
+                                {full.personality && <p>{t('characterPersonality')}：{full.personality}</p>}
+                                {(full.location || full.realm) && <p>{[full.location, full.realm].filter(Boolean).join(' · ')}</p>}
+                              </div>
+                            )
+                          })
+                      )}
+                      {refDockTab === 'foreshadow' && (
+                        openForeshadows.length === 0
+                          ? <div className="qibi-sub">{t('refNoForeshadow')}</div>
+                          : openForeshadows.map((entry, idx) => {
+                            const text = typeof entry === 'string' ? entry : `${entry.title || ''} ${entry.detail || ''}`
+                            const plantedOrd = typeof entry !== 'string' && entry.chapterId
+                              ? chapters.findIndex(c => c.id === Number(entry.chapterId))
+                              : -1
+                            const gap = plantedOrd >= 0 && chapterPosition >= 0 ? chapterPosition - plantedOrd : 0
+                            const stale = gap >= 8 && !text.split(/\s+/).some(w => w.length >= 2 && draft.includes(w))
+                            return (
+                              <div className={`qibi-card${stale ? ' stale' : ''}`} key={entry?.id ?? idx}>
+                                <div className="qibi-row">
+                                  <h4>{typeof entry === 'string' ? entry : (entry.title || `#${idx + 1}`)}</h4>
+                                  <span className="qibi-spacer" />
+                                  {stale && <span className="qibi-stale-badge">{t('refForeshadowStale')}</span>}
+                                </div>
+                                {typeof entry !== 'string' && entry.detail && <p>{entry.detail}</p>}
+                              </div>
+                            )
+                          })
+                      )}
+                      {refDockTab === 'notes' && (
+                        <AnnotationsPanel
+                          chapterId={chapterId}
+                          items={chapterId ? (extras?.annotations?.[String(chapterId)] ?? []) : []}
+                          editable={editable}
+                          onSave={nextItems => {
+                            const nextAnn = { ...(extras?.annotations ?? {}) }
+                            nextAnn[String(chapterId)] = nextItems
+                            void saveExtras({ annotations: nextAnn })
+                          }}
+                        />
+                      )}
+                      {refDockTab === 'health' && (
+                        <HealthPanel
+                          content={draft}
+                          editable={editable}
+                          whitelist={extras?.styleWhitelist ?? []}
+                          neutral={resolvedGenreProfile.id === 'freeform'}
+                          onFixQuotes={convertQuotesAction}
+                          onAddWhitelist={word => {
+                            const prev = Array.isArray(extras?.styleWhitelist) ? extras.styleWhitelist : []
+                            if (!prev.includes(word)) void saveExtras({ styleWhitelist: [...prev, word] })
+                          }}
+                          onRemoveWhitelist={word => {
+                            const prev = Array.isArray(extras?.styleWhitelist) ? extras.styleWhitelist : []
+                            void saveExtras({ styleWhitelist: prev.filter(x => x !== word) })
+                          }}
+                          onJumpText={phrase => {
+                            setFindQuery(phrase)
+                            openFind(false)
+                            const at = draftRef.current.indexOf(phrase)
+                            if (at >= 0 && editorRef.current) {
+                              editorRef.current.focus()
+                              editorRef.current.setSelectionRange(at, at + phrase.length)
+                              scrollTextareaToIndex(editorRef.current, at)
+                            }
+                          }}
+                        />
+                      )}
+                      {['outline', 'cast', 'foreshadow'].includes(refDockTab) && (
+                        <button
+                          type="button"
+                          className="qibi-btn small"
+                          onClick={() => setTab(refDockTab === 'outline' ? 'outline' : refDockTab === 'cast' ? 'characters' : 'continuity')}
+                        >{t('refOpenTab')}</button>
+                      )}
+                    </div>
+                  </aside>
+                )}
+
+                {aiOpen && aiDocked && (
+                  <AiDrawer
+                    key={`${status?.dbPath}:${novelId}:${chapterId}`}
+                    historyScope={JSON.stringify([status?.dbPath, status?.user?.id, novelId])}
+                    call={call}
+                    novelId={novelId}
+                    chapterId={chapterId}
+                    draft={draft}
+                    selection={aiSelection}
+                    initialMode={aiInitialMode}
+                    writable={writable}
+                    info={aiInfo}
+                    modelLoading={aiInfoLoading}
+                    modelKey={aiModelKey}
+                    onModelChange={selectAiModel}
+                    docked={true}
+                    onToggleDock={() => setAiDocked(false)}
+                    hasOutline={currentChapterOutlines.length > 0}
+                    genreProfile={resolvedGenreProfile.id}
+                    genrePresets={resolvedGenreProfile.aiPresets}
+                    authorRules={extras?.authorRules ?? ''}
+                    t={t}
+                    notify={notify}
+                    onApply={applyAi}
+                    onClose={() => { setAiOpen(false); setAiSelection(null); setAiInitialMode(null) }}
+                  />
+                )}
+              </div>
             ) : (
               <div className="qibi-empty">
                 <strong>{t('emptyChapter')}</strong>
@@ -4004,7 +5303,23 @@ function Workbench({ call, t, appearance }) {
           </div>
 
           <div className="qibi-tabpane" id="qibi-pane-characters" role="tabpanel" aria-labelledby="qibi-tab-characters" style={{ display: tab === 'characters' ? 'flex' : 'none' }}>
-            <CharactersTab key={novelId} call={call} novelId={novelId} chapterId={chapterId} writable={writable} active={tab === 'characters'} notify={notify} t={t} guard={guardDirty} modelKey={aiModelKey} onModelChange={selectAiModel} />
+            <CharactersTab key={novelId} call={call} novelId={novelId} chapterId={chapterId} writable={writable} active={tab === 'characters'} notify={notify} t={t} guard={guardDirty} modelKey={aiModelKey} onModelChange={selectAiModel} onDirtyChange={onCharactersDirty} onCharactersChanged={setCharacters} genreProfile={resolvedGenreProfile} onJumpChapter={id => { setTab('body'); void chooseChapter(id) }} />
+          </div>
+
+          <div className="qibi-tabpane" id="qibi-pane-studio" role="tabpanel" aria-labelledby="qibi-tab-studio" style={{ display: tab === 'studio' ? 'flex' : 'none' }}>
+            <StudioTab
+              key={novelId}
+              novel={activeNovel}
+              chapters={chapters}
+              characters={characters}
+              extras={extras}
+              resolvedGenreProfile={resolvedGenreProfile}
+              editable={writable}
+              onSaveExtras={saveExtras}
+              onInsertSnippet={insertSnippetText}
+              onJumpChapter={id => { setTab('body'); void chooseChapter(id) }}
+              onNotify={msg => notify('info', msg)}
+            />
           </div>
 
           <div className="qibi-tabpane" id="qibi-pane-distill" role="tabpanel" aria-labelledby="qibi-tab-distill" style={{ display: tab === 'distill' ? 'flex' : 'none' }}>
@@ -4012,7 +5327,7 @@ function Workbench({ call, t, appearance }) {
           </div>
 
           <div className="qibi-tabpane" id="qibi-pane-continuity" role="tabpanel" aria-labelledby="qibi-tab-continuity" style={{ display: tab === 'continuity' ? 'flex' : 'none' }}>
-            <ContinuityTab key={novelId} call={call} novelId={novelId} chapterId={chapterId} chapter={chapter} chapterDirty={dirty} organizer={{ ...continuity, organize: () => continuity.enqueue(chapterRef.current) }} writable={writable} active={tab === 'continuity'} notify={notify} t={t} />
+            <ContinuityTab key={novelId} call={call} novelId={novelId} chapterId={chapterId} chapter={chapter} chapterDirty={dirty} organizer={{ ...continuity, organize: () => continuity.enqueue(chapterRef.current) }} writable={writable} active={tab === 'continuity'} notify={notify} t={t} onDirtyChange={onContinuityDirty} />
           </div>
 
           <div className="qibi-tabpane" id="qibi-pane-search" role="tabpanel" aria-labelledby="qibi-tab-search" style={{ display: tab === 'search' ? 'flex' : 'none' }}>
@@ -4020,26 +5335,55 @@ function Workbench({ call, t, appearance }) {
           </div>
 
           <div className="qibi-tabpane" id="qibi-pane-revisions" role="tabpanel" aria-labelledby="qibi-tab-revisions" style={{ display: tab === 'revisions' ? 'flex' : 'none' }}>
-            <RevisionsTab key={chapterId ?? 'none'} call={call} novelId={novelId} chapterId={chapterId} writable={writable} active={tab === 'revisions'} notify={notify} onRestored={onChapterRestored} guard={guardDirty} t={t} />
+            <RevisionsTab key={chapterId ?? 'none'} call={call} novelId={novelId} chapterId={chapterId} currentContent={draft} writable={writable} active={tab === 'revisions'} notify={notify} onRestored={onChapterRestored} guard={guardDirty} t={t} />
           </div>
 
           <div className="qibi-tabpane" id="qibi-pane-export" role="tabpanel" aria-labelledby="qibi-tab-export" style={{ display: tab === 'export' ? 'flex' : 'none' }}>
-            <ExportTab key={novelId} call={call} novelId={novelId} notify={notify} t={t} />
+            <ExportTab key={novelId} call={call} novelId={novelId} volumes={volumesList} notify={notify} onOpenShare={() => setShareOpen(true)} t={t} />
           </div>
         </div>
       </div>
 
-      <div className="qibi-foot">
-        <span>{status?.dataDir}</span>
-        <span className="qibi-spacer" />
-        {versionMismatch && (
-          <span className="qibi-foot-warn" role="status">
-            {t('versionMismatch').replace('{client}', VERSION).replace('{host}', hostVersion)}
-          </span>
-        )}
-        <span className="qibi-foot-version" title={`build ${BUILD}`}>v{VERSION} · {BUILD}</span>
-        <span>{status?.user ? `${status.user.username}` : ''}</span>
-      </div>
+      {chapterContext && (
+        <div
+          className="qibi-context"
+          style={{ left: Math.min(chapterContext.x, window.innerWidth - 190), top: Math.min(chapterContext.y, window.innerHeight - 220) }}
+          onClick={event => event.stopPropagation()}
+        >
+          <div className="qibi-context-label">{chapterContext.chapter.title}</div>
+          <button type="button" onClick={() => { const target = chapterContext.chapter; setChapterContext(null); setTab('body'); void chooseChapter(target.id) }}>
+            <IconFileText size={13} />{t('chapterContextOpen')}
+          </button>
+          <button type="button" disabled={!writable} onClick={async () => { const target = chapterContext.chapter; setChapterContext(null); await chooseChapter(target.id); void openChapterEdit() }}>
+            <IconEdit size={13} />{t('edit')}
+          </button>
+          {volumesList.length > 0 && writable && (
+            <>
+              <div className="qibi-context-sep" />
+              <div className="qibi-context-label">{t('chapterVolume')}</div>
+              {[{ id: null, title: t('ungroupedChapters') }, ...volumesList].map(vol => (
+                <button
+                  key={vol.id ?? 'none'}
+                  type="button"
+                  onClick={async () => {
+                    const target = chapterContext.chapter
+                    setChapterContext(null)
+                    try {
+                      await call('updateChapter', { chapterId: target.id, volumeId: vol.id })
+                      await refreshChapters(novelId, chapterIdRef.current)
+                      notify('info', t('savedNotice'))
+                    } catch (cause) { notify('error', causeText(cause)) }
+                  }}
+                >{vol.title}</button>
+              ))}
+            </>
+          )}
+          <div className="qibi-context-sep" />
+          <button type="button" className="danger" disabled={!writable} onClick={() => { const target = chapterContext.chapter; setChapterContext(null); void deleteChapter(target) }}>
+            <IconTrash size={13} />{t('delete')}
+          </button>
+        </div>
+      )}
 
       {contextMenu && (
         <div
@@ -4050,14 +5394,14 @@ function Workbench({ call, t, appearance }) {
           <div className="qibi-context-label">“{contextMenu.text.slice(0, 16)}{contextMenu.text.length > 16 ? '…' : ''}”</div>
           {aiInfo?.available && (
             <>
-              <button type="button" onClick={() => openAi({ ...contextMenu }, 'deslop-selection')}>{t('aiDeslop')}</button>
-              <button type="button" onClick={() => openAi({ ...contextMenu }, 'polish-selection')}>{t('aiPolish')}</button>
-              <button type="button" onClick={() => openAi({ ...contextMenu }, 'expand-selection')}>{t('aiExpand')}</button>
+              <button type="button" onClick={() => openAi({ ...contextMenu }, 'deslop-selection')}><IconSparkles size={13} />{t('aiDeslop')}</button>
+              <button type="button" onClick={() => openAi({ ...contextMenu }, 'polish-selection')}><IconWand size={13} />{t('aiPolish')}</button>
+              <button type="button" onClick={() => openAi({ ...contextMenu }, 'expand-selection')}><IconPlus size={13} />{t('aiExpand')}</button>
               <div className="qibi-context-sep" />
             </>
           )}
           <button type="button" onClick={() => void copySelection()}>{t('copySelection')}</button>
-          <button type="button" onClick={() => void cutSelection()}>{t('cutSelection')}</button>
+          <button type="button" disabled={!editable} onClick={() => void cutSelection()}>{t('cutSelection')}</button>
           <button
             type="button"
             onClick={() => {
@@ -4069,7 +5413,53 @@ function Workbench({ call, t, appearance }) {
         </div>
       )}
 
-      {aiOpen && (
+      {quickJumpOpen && (
+        <div className="qibi-overlay qibi-quickjump-overlay" onMouseDown={event => { if (event.target === event.currentTarget) setQuickJumpOpen(false) }}>
+          <div className="qibi-dialog qibi-quickjump-dialog" role="dialog" aria-modal="true" aria-label={t('quickJump')}>
+            <div className="qibi-quickjump-input-wrap">
+              <IconSearch size={15} />
+              <input
+                autoFocus
+                className="qibi-quickjump-input"
+                value={quickJumpQuery}
+                placeholder={t('quickJumpPlaceholder')}
+                onChange={event => { setQuickJumpQuery(event.target.value); setQuickJumpIndex(0) }}
+                onKeyDown={event => {
+                  if (event.key === 'Escape') { event.preventDefault(); setQuickJumpOpen(false) }
+                  else if (event.key === 'ArrowDown') { event.preventDefault(); setQuickJumpIndex(i => Math.min(Math.max(0, quickJumpList.length - 1), i + 1)) }
+                  else if (event.key === 'ArrowUp') { event.preventDefault(); setQuickJumpIndex(i => Math.max(0, i - 1)) }
+                  else if (event.key === 'Enter' && quickJumpList[quickJumpIndex]) {
+                    event.preventDefault()
+                    const target = quickJumpList[quickJumpIndex]
+                    setQuickJumpOpen(false)
+                    setTab('body')
+                    void chooseChapter(target.id)
+                  }
+                }}
+              />
+              <button type="button" className="qibi-btn small ghost icon-only" aria-label={t('close')} onClick={() => setQuickJumpOpen(false)}><IconClose size={13} /></button>
+            </div>
+            <div className="qibi-quickjump-list">
+              {quickJumpList.length === 0 && <div className="qibi-side-note">{t('noMatch')}</div>}
+              {quickJumpList.map((row, idx) => (
+                <button
+                  key={row.id}
+                  type="button"
+                  className={`qibi-quickjump-item${idx === quickJumpIndex ? ' active' : ''}`}
+                  onClick={() => { setQuickJumpOpen(false); setTab('body'); void chooseChapter(row.id) }}
+                >
+                  <span className={`qibi-dot ${chapterDotClass(row.status)}`} />
+                  <span className="qibi-chapter-name">{highlightText(row.title, quickJumpQuery)}</span>
+                  <span className="qibi-chapter-words">{formatWords(row.wordCount)}</span>
+                </button>
+              ))}
+            </div>
+            <div className="qibi-quickjump-foot">{t('quickJumpHint')}</div>
+          </div>
+        </div>
+      )}
+
+      {aiOpen && (!aiDocked || tab !== 'body' || !chapter) && (
         <AiDrawer
           key={`${status?.dbPath}:${novelId}:${chapterId}`}
           historyScope={JSON.stringify([status?.dbPath, status?.user?.id, novelId])}
@@ -4084,7 +5474,12 @@ function Workbench({ call, t, appearance }) {
           modelLoading={aiInfoLoading}
           modelKey={aiModelKey}
           onModelChange={selectAiModel}
-          hasOutline={outlines.some(row => row.chapterId === chapterId)}
+          docked={false}
+          onToggleDock={() => setAiDocked(true)}
+          hasOutline={currentChapterOutlines.length > 0}
+          genreProfile={resolvedGenreProfile.id}
+          genrePresets={resolvedGenreProfile.aiPresets}
+          authorRules={extras?.authorRules ?? ''}
           t={t}
           notify={notify}
           onApply={applyAi}
@@ -4092,9 +5487,25 @@ function Workbench({ call, t, appearance }) {
         />
       )}
 
+      <ShareCardDialog
+        open={shareOpen}
+        onClose={() => setShareOpen(false)}
+        novelTitle={activeNovel?.title ?? ''}
+        chapterTitle={chapter?.title ?? ''}
+        author={activeNovel?.author ?? status?.user?.username ?? ''}
+        excerpt={(() => {
+          const el = editorRef.current
+          if (el && el.selectionStart !== el.selectionEnd) {
+            return draft.slice(el.selectionStart, el.selectionEnd).trim()
+          }
+          return draft.trim().slice(0, 220)
+        })()}
+      />
+
       {novelDialogNode}
       {chapterDialogNode}
       {dataSettingsDialogNode}
+      {confirmNode}
     </div>
   )
 }

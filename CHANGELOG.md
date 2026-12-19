@@ -1,5 +1,36 @@
 # 更新记录
 
+## 1.6.0
+
+本版全面重构写作台界面与排版体验，新增「书房」创作手账与「自由原创模式（无模板）」，支持 DOCX / EPUB / 全书归档导出，并完成一轮安全、并发与工具层 Bug 修复。
+
+### 自由原创模式（无模板）与题材自适应
+
+- 新增「无模板 / 自由原创」（`freeform`）视角：AI 提示词去除「黄金三章 / 金手指 / 毒点 / 7 Gate / 网文编辑」等套路词，提供发散与反套路预设芯片；混合或实验题材（如「赛博志怪言情」「实验寓言」）不再自动强套单一类型模板。
+- 书房首栏新增「本书创作公约」（`authorRules`，最多 6000 字）：同时接入面板 `/api/qibi/ai`、`qibi_context` 与系统提示词最高优先级，让 AI 严格服从作者自创规则、语感与禁忌。
+- 右栏新增中性「观察」（原「体检」）面板：`freeform` 模式下不打分、不评判；所有套话、重复段首和「的 / 得 / 地」提示支持一键加入「风格观察白名单」。
+- 设定集分类、年表支线 / 维度、人物账本 7 个栏位名称与章节情绪标签全部支持按作品自由自定义。
+- 内置言情、古风、悬疑、文艺、玄幻与通用视角，可按需手动切换。
+
+### 工作台界面与创作工具
+
+- 重构单行顶栏、作品切换浮层、分组 SVG 页签栏、可折叠可拖拽侧栏（180–420px）、分卷分组列表、纸面编辑区、可折叠提示条、右栏写作参考区（细纲 / 出场 / 伏笔 / 批注 / 观察）与停靠并排 AI 抽屉。
+- 新增排版设置（字体预设、字号 13–22px、行距 1.5–2.3、版心宽度、纸面质感、每日目标、打字机居中滚动、专注模式柔化周边界面）与 `Ctrl+K` 快速跳章、`Ctrl+S` 强制保存、`Alt+↑/↓` 切换章节、大小写/正则查找替换。
+- 新增独立扩展文件 `dataDir/qibi-extras.json`（不修改 `novelforge.db` 表结构，仅在写入时创建，只读模式拦截）：承载「书房」（创作公约、设定集、多支线年表、含双向称呼的关系网、灵感箱、12 周写作热力图与篇幅柱图）、单章私有批注与章节情绪标签。
+- AI 抽屉支持逐段 Diff 勾选采纳 / 保留原文、追问微调（`refine` 模式）、A/B 历史草稿对比及 >12,000 字整章改写预警。
+- 新增工具栏中文弯引号转换（跳过代码块）、人物出场章节反查、章节移至分卷（弹窗与右键菜单）、长期未推进伏笔提醒、版本历史预览与 Diff。
+- 导出页支持 Markdown / TXT / Word（`.docx`）/ EPUB 3.0（`.epub`）、按分卷筛选、全书 JSON 归档导出与 SVG / PNG 金句分享卡片。
+
+### 安全性、并发与工具层修复
+
+- `saveChapter` 将 `requireTokenIfNonEmpty` / `allowEmpty` / `allowTruncate` 校验收进 `BEGIN IMMEDIATE` 事务内；`createChapter` 支持单事务写入正文与分卷；`restoreChapterBackup` 单事务恢复；`deleteNovel` 清理对应作品的 `chapter-backups` 备份文件。
+- `parser.js` EPUB 改为流式解压（按真实解压字节限制 20MB / 条目、200MB / 包，防伪造头 ZIP 炸弹）；修复 UTF-16 BOM / 广告启发式与大文件分片解析。
+- `appendDistilledSource` 在 base64 解码前校验分块大小；`completeDistilledSource` 校验 `uploading` 状态与字节数；`ai.js` 拒绝 >12,000 字整章改写（防静默截断）。
+- `store.signature()` 纳入 `PRAGMA data_version`；修复 `#cols` 瞬时失败缓存污染、BM25 `avgLen` 统计、跨库/跨作者校验、`character-ai` 代理对截断保护与 `continuity-ai` 空标题伏笔过滤。
+- `tools.js` 补齐 `qibi_storage` / `qibi_search` / `qibi_export` 异常收敛、`qibi_character(appearances)`、`qibi_export(docx/epub/volumeId/chapterIds)`、`qibi_distill` JSON 校验与工具输出 `token` 暴露。
+- 前端补齐 `chooseNovel` / `chooseChapter` / `openChapterFromSearch` 切换锁、`refreshNovels` / `refreshChapters` 序号守卫、`beforeunload` 脏状态提醒、参考栏伏笔回切刷新与 StrictMode 下统计写入防双发。
+- 28 个回归脚本（含新增 `optimizations-check.mjs` 与 `v16-features-check.mjs`）全部通过。
+
 ## 1.5.0
 
 本版新增面板内模型选择与「去除空行」，并补齐版本可诊断性、备份恢复与 CI。

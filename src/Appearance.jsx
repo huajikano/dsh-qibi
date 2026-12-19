@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { DEFAULT_THEME, PREFERENCE_KEY, THEMES, normalizeThemePreference, readThemePreference, saveThemePreference, themeVariables } from './themes.js'
 import { DENSITY_KEY, DEFAULT_DENSITY, normalizeDensity, readDensity, saveDensity } from './density.js'
+import { DEFAULT_TYPOGRAPHY, FONT_PRESETS, TYPOGRAPHY_KEY, WIDTH_PRESETS, normalizeTypography, readTypography, saveTypography, typographyVariables } from './typography.js'
 
 function systemIsDark() {
   try { return typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches }
@@ -28,7 +29,8 @@ function Specimen({ theme, mode, t }) {
 }
 
 /** A live appearance control inside the plugin, not a separate preview page or global theme. */
-export function ThemeDialog({ preference, density = DEFAULT_DENSITY, systemDark, feedback, onChange, onDensityChange, onClose, t }) {
+export function ThemeDialog({ preference, density = DEFAULT_DENSITY, typography = DEFAULT_TYPOGRAPHY, systemDark, feedback, onChange, onDensityChange, onTypographyChange, onClose, t }) {
+  const typo = normalizeTypography(typography)
   const dialogRef = useRef(null)
   const closeRef = useRef(onClose)
   closeRef.current = onClose
@@ -79,6 +81,38 @@ export function ThemeDialog({ preference, density = DEFAULT_DENSITY, systemDark,
           {preference.theme === 'host' ? <div className="qibi-card qibi-theme-host-hint">{t('themeHostHint')}</div> : <div className="qibi-theme-specimens"><Specimen theme={theme} mode="light" t={t} /><Specimen theme={theme} mode="dark" t={t} /></div>}
           <fieldset className="qibi-theme-mode-options qibi-density-options"><legend>{t('densityTitle')}</legend>{['comfortable', 'compact'].map(value => <label key={value} className={`qibi-theme-mode${density === value ? ' selected' : ''}`}><input type="radio" name={`${id}-density`} value={value} checked={density === value} onChange={() => onDensityChange?.(value)} />{t(value === 'comfortable' ? 'densityComfortable' : 'densityCompact')}</label>)}</fieldset>
           <p className="qibi-sub">{t(density === 'comfortable' ? 'densityComfortableHint' : 'densityCompactHint')}</p>
+          <div className="qibi-typo-section">
+            <fieldset className="qibi-theme-mode-options"><legend>{t('typoFontTitle')}</legend>{FONT_PRESETS.map(item => <label key={item.id} className={`qibi-theme-mode${typo.font === item.id ? ' selected' : ''}`}><input type="radio" name={`${id}-font`} value={item.id} checked={typo.font === item.id} onChange={() => onTypographyChange?.({ ...typo, font: item.id })} />{t(item.labelKey)}</label>)}</fieldset>
+            <fieldset className="qibi-theme-mode-options"><legend>{t('typoWidthTitle')}</legend>{WIDTH_PRESETS.map(item => <label key={item.id} className={`qibi-theme-mode${typo.maxWidth === item.id ? ' selected' : ''}`}><input type="radio" name={`${id}-width`} value={item.id} checked={typo.maxWidth === item.id} onChange={() => onTypographyChange?.({ ...typo, maxWidth: item.id })} />{t(item.labelKey)}</label>)}</fieldset>
+            <div className="qibi-typo-grid">
+              <label className="qibi-field">
+                <span className="qibi-label">{t('typoFontSize')} · {typo.fontSize}px</span>
+                <input type="range" min="13" max="22" step="1" value={typo.fontSize} onChange={event => onTypographyChange?.({ ...typo, fontSize: Number(event.target.value) })} />
+              </label>
+              <label className="qibi-field">
+                <span className="qibi-label">{t('typoLineHeight')} · {typo.lineHeight.toFixed(1)}</span>
+                <input type="range" min="1.5" max="2.3" step="0.1" value={typo.lineHeight} onChange={event => onTypographyChange?.({ ...typo, lineHeight: Number(event.target.value) })} />
+              </label>
+              <label className="qibi-field">
+                <span className="qibi-label">{t('dailyGoalTitle')}</span>
+                <input className="qibi-input" type="number" min="0" max="100000" step="100" value={typo.dailyGoal} onChange={event => onTypographyChange?.({ ...typo, dailyGoal: Number(event.target.value) })} />
+              </label>
+            </div>
+            <div className="qibi-typo-toggles">
+              <label className="qibi-check qibi-typo-paper">
+                <input type="checkbox" checked={typo.paper} onChange={event => onTypographyChange?.({ ...typo, paper: event.target.checked })} />
+                <span>{t('typoPaperSurface')}</span>
+              </label>
+              <label className="qibi-check qibi-typo-paper">
+                <input type="checkbox" checked={typo.typewriterScroll} onChange={event => onTypographyChange?.({ ...typo, typewriterScroll: event.target.checked })} />
+                <span>打字机居中滚动</span>
+              </label>
+              <label className="qibi-check qibi-typo-paper">
+                <input type="checkbox" checked={typo.focusModeDim} onChange={event => onTypographyChange?.({ ...typo, focusModeDim: event.target.checked })} />
+                <span>专注模式柔化周边界面</span>
+              </label>
+            </div>
+          </div>
           <p className="qibi-sub" id={`${id}-hint`}>{t('themeScopeHint')}</p>
           <p className={`qibi-sub${feedback === 'failed' ? ' qibi-theme-save-error' : ''}`} role="status" aria-live="polite">{feedback === 'failed' ? t('themeSaveFailed') : feedback === 'saved' ? t('themeSaved') : t('themeInstantHint')}</p>
         </div>
@@ -92,10 +126,12 @@ export function ThemeDialog({ preference, density = DEFAULT_DENSITY, systemDark,
 export function AppearanceFrame({ t, children }) {
   const [preference, setPreference] = useState(readThemePreference)
   const [density, setDensity] = useState(readDensity)
+  const [typography, setTypography] = useState(readTypography)
   const [systemDark, setSystemDark] = useState(systemIsDark)
   const [open, setOpen] = useState(false)
   const [feedback, setFeedback] = useState('idle')
   const resolved = themeVariables(preference, systemDark)
+  const typoVars = typographyVariables(typography)
   const openDialog = useCallback(() => { setFeedback('idle'); setOpen(true) }, [])
   const closeDialog = useCallback(() => setOpen(false), [])
   const change = useCallback(next => {
@@ -107,6 +143,12 @@ export function AppearanceFrame({ t, children }) {
   const changeDensity = useCallback(value => {
     const result = saveDensity(value)
     setDensity(result.density)
+    setFeedback(result.saved ? 'saved' : 'failed')
+  }, [])
+
+  const changeTypography = useCallback(next => {
+    const result = saveTypography(next)
+    setTypography(result.typography)
     setFeedback(result.saved ? 'saved' : 'failed')
   }, [])
 
@@ -125,8 +167,12 @@ export function AppearanceFrame({ t, children }) {
     if (typeof window === 'undefined') return undefined
     const update = event => {
       if (event.key === DENSITY_KEY) { setDensity(normalizeDensity(event.newValue)); return }
+      if (event.key === TYPOGRAPHY_KEY) {
+        try { setTypography(normalizeTypography(event.newValue ? JSON.parse(event.newValue) : null)) } catch { setTypography({ ...DEFAULT_TYPOGRAPHY }) }
+        return
+      }
       if (event.key !== PREFERENCE_KEY && event.key !== null) return
-      if (event.key === null) setDensity(DEFAULT_DENSITY)
+      if (event.key === null) { setDensity(DEFAULT_DENSITY); setTypography({ ...DEFAULT_TYPOGRAPHY }) }
       let next = DEFAULT_THEME
       if (event.key !== null && event.newValue !== null) {
         try { next = normalizeThemePreference(JSON.parse(event.newValue)) } catch { /* Keep the explicit white fallback. */ }
@@ -138,8 +184,8 @@ export function AppearanceFrame({ t, children }) {
   }, [])
 
   const theme = THEMES.find(row => row.id === preference.theme) ?? THEMES[0]
-  return <div className="qibi-theme-scope" data-qibi-theme={resolved.theme} data-qibi-appearance={resolved.appearance} data-qibi-density={density} style={{ ...resolved.variables, colorScheme: resolved.colorScheme }}>
-    {children({ open: openDialog, name: t(theme.nameKey), preference })}
-    {open && <ThemeDialog preference={preference} density={density} systemDark={systemDark} feedback={feedback} onChange={change} onDensityChange={changeDensity} onClose={closeDialog} t={t} />}
+  return <div className="qibi-theme-scope" data-qibi-theme={resolved.theme} data-qibi-appearance={resolved.appearance} data-qibi-density={density} data-qibi-paper={typography.paper ? 'on' : 'off'} data-qibi-dim={typography.focusModeDim ? 'on' : 'off'} style={{ ...resolved.variables, ...typoVars, colorScheme: resolved.colorScheme }}>
+    {children({ open: openDialog, name: t(theme.nameKey), preference, typography })}
+    {open && <ThemeDialog preference={preference} density={density} typography={typography} systemDark={systemDark} feedback={feedback} onChange={change} onDensityChange={changeDensity} onTypographyChange={changeTypography} onClose={closeDialog} t={t} />}
   </div>
 }

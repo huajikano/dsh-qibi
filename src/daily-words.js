@@ -27,8 +27,8 @@ export function resolveDailyBaseline({ storage, key, words = 0, today = dayStamp
     const raw = storage?.getItem(key)
     if (raw) saved = JSON.parse(raw)
   } catch { saved = null }
-  const valid = saved && typeof saved === 'object' && saved.date === today && Number.isFinite(Number(saved.baseline))
-  if (valid) return { baseline: Math.max(0, Number(saved.baseline)), today, reset: false }
+  const valid = saved && typeof saved === 'object' && saved.date === today && typeof saved.baseline === 'number' && Number.isFinite(saved.baseline)
+  if (valid) return { baseline: Math.max(0, saved.baseline), today, reset: false }
   try { storage?.setItem(key, JSON.stringify({ date: today, baseline: current })) } catch { /* 隐私模式忽略 */ }
   return { baseline: current, today, reset: true }
 }

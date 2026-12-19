@@ -46,7 +46,7 @@
 
 ## 工作台一览
 
-DSH 左侧栏出现一枚「起笔」图标，点开是 DSH 原生面板（不是 iframe）。左侧作品 → 章节树，右侧八个页签：
+左侧栏出现一枚「起笔」图标，点开是 DSH 原生面板（不是 iframe）。左侧作品 → 章节树，右侧九个页签（新增 **书房**）：
 
 | 页签 | 做什么 |
 | :--- | :--- |
@@ -55,9 +55,10 @@ DSH 左侧栏出现一枚「起笔」图标，点开是 DSH 原生面板（不�
 | **人物** | 人物设定卡与动态账本（位置 / 境界 / 道具 / 状态 / 近期事件 / 关键关系） |
 | **蒸馏** | 作者素材解析、生成提示、风格版本与作品绑定 |
 | **连续性** | 分卷、章节微摘要（关键事件 / 章末钩子）、作品写作状态与伏笔账本 |
+| **书房** | 创作公约（AI 最高优先级规则）、自由分类设定集、多支线年表、含双向称呼的关系网、灵感箱与 12 周写作统计（独立存在 `qibi-extras.json`，不改 `novelforge.db`） |
 | **检索** | 关键词检索 + 起笔自带 BM25 知识库检索，可整本重建索引 |
-| **版本** | 章节历史版本列表与恢复（恢复前先把当前正文备份） |
-| **导出** | 整本导出 Markdown / TXT 文本 |
+| **版本** | 章节历史版本列表、预览、Diff 对比与恢复（恢复前先把当前正文备份） |
+| **导出** | Markdown / TXT / Word（`.docx`）/ EPUB（`.epub`）、按分卷筛选、全书 JSON 归档与金句分享卡片 |
 
 保存状态在标题栏直接可见：`保存中… / 已保存 / 未保存 / 冲突`。**冲突**时不会静默覆盖，而是给出「重载起笔版本」与「强制覆盖（先备份）」两个出口。
 
@@ -70,6 +71,13 @@ DSH 左侧栏出现一枚「起笔」图标，点开是 DSH 原生面板（不�
 - **跟随 DSH** 直接采用宿主当前主题，不单独覆盖起笔颜色。
 - 设置中可同时查看浅深色示例，也可一键 **恢复默认白色**。选择保存在当前浏览器；存储被禁用时会明确提示。
 - 主题只影响起笔及其弹窗，不改变 DSH 全局主题；切换不会重新加载章节或清空编辑状态。
+
+### 1.6.0 新增：自由原创模式、书房与工作台重做
+
+- **无模板 / 自由原创模式**：默认不对混合或实验题材强套单一类型模板；在 **书房 → 创作公约** 中可写下本书的自定义规则、美学与禁忌（AI 最高优先级，面板与对话均生效）。
+- **风格观察与白名单**：右栏「观察」页在自由模式下不打分、不评判；任何提醒均可一键加入本书白名单，保留你的重复句、意象与语感。
+- **全面自由自定义**：设定集分类、年表支线 / 维度、人物账本 7 个栏位名与章节情绪标签均支持自由输入；另提供言情、古风、悬疑、文艺、玄幻与通用视角。
+- **审改与导出升级**：AI 抽屉支持逐段勾选采纳 / 保留原文、追问微调与 A/B 历史对比；支持 `.docx` / `.epub` / 全书 JSON 归档导出及 SVG / PNG 金句分享卡片；章节支持移至分卷。
 
 ### 连续性自动整理（v1.5.0）
 
@@ -102,17 +110,17 @@ DSH 左侧栏出现一枚「起笔」图标，点开是 DSH 原生面板（不�
 
 > **运行要求**：已验证 DSH `0.2.2-rc.3` · Node.js ≥ 24。首次使用自动准备空白数据库；也可主动连接原起笔数据库，无须运行起笔桌面程序。
 
-推荐从 [v1.5.0 Release](https://github.com/huajikano/dsh-qibi/releases/tag/v1.5.0) 安装预构建包，已包含 `client.js`，不需要本机构建前端：
+推荐从 [v1.6.0 Release](https://github.com/huajikano/dsh-qibi/releases/tag/v1.6.0) 安装预构建包，已包含 `client.js`，不需要本机构建前端：
 
 ```sh
-dsh plugin --profile web add -w https://github.com/huajikano/dsh-qibi/releases/download/v1.5.0/dsh-qibi-1.5.0.tgz
+dsh plugin --profile web add -w https://github.com/huajikano/dsh-qibi/releases/download/v1.6.0/dsh-qibi-1.6.0.tgz
 dsh web
 ```
 
 也可从固定 GitHub 标签安装源码包：
 
 ```sh
-dsh plugin --profile web add -w github:huajikano/dsh-qibi#v1.5.0
+dsh plugin --profile web add -w github:huajikano/dsh-qibi#v1.6.0
 ```
 
 桌面版可在 **设置 → 插件 → 添加插件** 中粘贴上述 `.tgz` 下载地址，或选择解压后的本地目录。
@@ -142,7 +150,7 @@ dsh plugin --profile web add -w github:huajikano/dsh-qibi#v1.5.0
 | **检索** | 与起笔同源的 BM25（`kb_chunks`、同一套分词与打分），写入时同步重建该章分块 |
 | **AI 人物** | “人物”页可从当前章或全书已保存正文提取候选，也可用一句话构想生成一个角色；先勾选编辑再确认导入，同名跳过不覆盖。全书分析默认有章节与字符上限，超出会提示 |
 | **蒸馏作者** | 上传 TXT / MD / HTML / JSON / EPUB 样章解析成素材；把 Agent 产出的三段结果存为版本，可回滚、可绑定到作品；绑定后生成时遵循该版本的写作 Skill |
-| **导出** | 整本 Markdown / TXT，返回文本与建议文件名（落盘交给 DSH 的文件工具） |
+| **导出** | 整本或按分卷导出 Markdown / TXT / Word（`.docx`）/ EPUB（`.epub`），以及全书归档 JSON |
 | **不重复造轮子** | 插件不内置模型调用层：AI 走 DSH 自己的 `ctx.llm`，用你当前默认模型，因此不需要在插件里另配 Key |
 
 ---
@@ -160,11 +168,11 @@ dsh plugin --profile web add -w github:huajikano/dsh-qibi#v1.5.0
 | `qibi_chapter` | `list` `read` `write` `create` `update` `delete` `move` | 章节读写与增删；完整 `read` 返回 `token`，写入时带 `expectedToken` |
 | `qibi_revision` | `list` `restore` | 章节版本历史与恢复 |
 | `qibi_outline` | `list` `create` `update` `delete` | 总纲与章节细纲 |
-| `qibi_character` | `list` `create` `update` `delete` `state` `set_state` `ai_extract` `ai_generate` `import_candidates` | 人物设定与动态账本；AI 只生成候选，确认导入时同名跳过 |
+| `qibi_character` | `list` `create` `update` `delete` `state` `set_state` `appearances` `ai_extract` `ai_generate` `import_candidates` | 人物设定、动态账本与出场反查；AI 只生成候选，确认导入时同名跳过 |
 | `qibi_continuity` | `volumes` `create_volume` `update_volume` `summary` `set_summary` `writer_state` `set_writer_state` | 分卷、章节摘要、写作状态与伏笔账本 |
 | `qibi_kb` | `query` `stats` `reindex` | 起笔自带 BM25 检索与索引维护 |
 | `qibi_search` | — | 章节标题/正文 + 人物关键词检索 |
-| `qibi_export` | — | 整本 Markdown / TXT |
+| `qibi_export` | — | Markdown / TXT / DOCX / EPUB（支持分卷与章节筛选） |
 | `qibi_distill` | `authors` `author` `read` `save` `bind` `unbind` `versions` `rollback` `create` `add_text` | 蒸馏作者的素材、版本与绑定 |
 
 写章节的推荐顺序：**先 `qibi_chapter(action=read)` 拿 `token`，再带 `expectedToken` 写入**。这样作者同时在起笔里改稿时不会被覆盖。
@@ -238,7 +246,7 @@ AI 写作顶部“生成模型”旁提供“思考强度”选择，档位直�
 
 - 地图编辑器、管理员与公网隧道、起笔自带的模型调用层不在插件范围内（AI 由 DSH 承担）。
 - 蒸馏作者在插件里**不调用模型**：面板负责素材与版本，生成由 Agent 通过 `qibi_distill` 完成。
-- 分卷可新建与修改，但「章节归属哪个分卷」仍按起笔数据只读展示。
+- 分卷可新建与修改，章节也可在弹窗与右键菜单中移至分卷或移回未分卷（数据库需包含 `volume_id` 与 `volumes` 表）。
 - 若在起笔里大批量重建 BM25 索引，请以起笔侧结果为准。
 
 ---
@@ -296,4 +304,4 @@ npm run test:local        # 可选：针对本机已有起笔库的集成自检
 
 The panel follows the host language; switch at **Settings → General → Language**. Your manuscripts, outlines and assets keep whatever language they already use.
 
-dsh-qibi is a DeepSeek Harness plugin with a native writing panel, eight tabs, 13 `qibi_*` tools and 13 AI writing actions routed through `ctx.llm`. A fresh Windows install prefers `D:\dsh-qibi\data` and initializes an empty compatible SQLite database with one local author and no novels. Use **Data location** to create a new empty library or explicitly connect an existing QiBi library; the host configuration editor saves the choice across restarts. Existing databases are never migrated or overwritten during setup. Chapter writes use revision backups and optimistic-lock tokens. The QiBi desktop app is optional and need not be running.
+dsh-qibi is a DeepSeek Harness plugin with a native writing panel, nine tabs (including the new **Studio** with **Author Manifesto / Freeform mode**, Codex, multi-strand Timeline, Relationships, Snippets, and 12-week Stats stored separately in `qibi-extras.json`), 13 `qibi_*` tools and 13 AI writing actions routed through `ctx.llm`. A fresh Windows install prefers `D:\dsh-qibi\data` and initializes an empty compatible SQLite database with one local author and no novels. Use **Data location** to create a new empty library or explicitly connect an existing QiBi library; the host configuration editor saves the choice across restarts. Existing databases are never migrated or overwritten during setup. Chapter writes use revision backups and optimistic-lock tokens. The QiBi desktop app is optional and need not be running.

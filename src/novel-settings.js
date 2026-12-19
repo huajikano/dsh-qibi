@@ -16,5 +16,5 @@ export function novelPayload(form, initial) {
   const payload = { ...value, title: value.title.trim() }
   if (initial == null) return payload
   const before = novelForm(initial)
-  return Object.fromEntries(Object.entries(payload).filter(([key]) => value[key] !== before[key]))
+  return Object.fromEntries(Object.entries(payload).filter(([key, next]) => next !== before[key]))
 }
