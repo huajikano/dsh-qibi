@@ -55,7 +55,7 @@
 | **人物** | 人物设定卡与动态账本（位置 / 境界 / 道具 / 状态 / 近期事件 / 关键关系） |
 | **蒸馏** | 作者素材解析、生成提示、风格版本与作品绑定 |
 | **连续性** | 分卷、章节微摘要（关键事件 / 章末钩子）、作品写作状态与伏笔账本 |
-| **书房** | 创作公约（AI 最高优先级规则）、自由分类设定集、多支线年表、含双向称呼的关系网、灵感箱与 12 周写作统计（独立存在 `qibi-extras.json`，不改 `novelforge.db`） |
+| **书房** | 创作公约（AI 最高优先级规则）、势力格局、地图布局、重大事件与多支线年表、双向称呼关系网、自由分类设定集、灵感箱与 12 周写作统计（均支持「私密 / 生效章号」防剧透；独立存在 `qibi-extras.json`，不改 `novelforge.db`） |
 | **检索** | 关键词检索 + 起笔自带 BM25 知识库检索，可整本重建索引 |
 | **版本** | 章节历史版本列表、预览、Diff 对比与恢复（恢复前先把当前正文备份） |
 | **导出** | Markdown / TXT / Word（`.docx`）/ EPUB（`.epub`）、按分卷筛选、全书 JSON 归档与金句分享卡片 |
@@ -71,6 +71,12 @@
 - **跟随 DSH** 直接采用宿主当前主题，不单独覆盖起笔颜色。
 - 设置中可同时查看浅深色示例，也可一键 **恢复默认白色**。选择保存在当前浏览器；存储被禁用时会明确提示。
 - 主题只影响起笔及其弹窗，不改变 DSH 全局主题；切换不会重新加载章节或清空编辑状态。
+
+### 1.6.1 新增：势力 / 地图 / 重大事件、防剧透与超长篇上下文压缩
+
+- **书房完整世界观**：新增 **势力格局** 与 **地图布局**（按大区分组，联动势力与相邻连通），年表支持 **重大事件** 优先保底。
+- **防剧透开关与生效章号**：势力、地图、年表、关系网、设定集均支持「仅作者私密（不喂给 AI）」与「第 N 章起生效」，卡片一键切换。
+- **按章相关性注入与按卷折叠**：AI 上下文优先挑选本章提及的设定，并对早期已完结分卷自动折叠汇总；同步打通 `qibi_search`、补齐 EPUB 分卷页与嵌套目录、`exportArchive` 分卷归属与蒸馏作者备份，修复多书 KB 章号错位及「观察」误伤角色名。
 
 ### 1.6.0 新增：自由原创模式、书房与工作台重做
 
@@ -110,17 +116,17 @@
 
 > **运行要求**：已验证 DSH `0.2.2-rc.3` · Node.js ≥ 24。首次使用自动准备空白数据库；也可主动连接原起笔数据库，无须运行起笔桌面程序。
 
-推荐从 [v1.6.0 Release](https://github.com/huajikano/dsh-qibi/releases/tag/v1.6.0) 安装预构建包，已包含 `client.js`，不需要本机构建前端：
+推荐从 [v1.6.1 Release](https://github.com/huajikano/dsh-qibi/releases/tag/v1.6.1) 安装预构建包，已包含 `client.js`，不需要本机构建前端：
 
 ```sh
-dsh plugin --profile web add -w https://github.com/huajikano/dsh-qibi/releases/download/v1.6.0/dsh-qibi-1.6.0.tgz
+dsh plugin --profile web add -w https://github.com/huajikano/dsh-qibi/releases/download/v1.6.1/dsh-qibi-1.6.1.tgz
 dsh web
 ```
 
 也可从固定 GitHub 标签安装源码包：
 
 ```sh
-dsh plugin --profile web add -w github:huajikano/dsh-qibi#v1.6.0
+dsh plugin --profile web add -w github:huajikano/dsh-qibi#v1.6.1
 ```
 
 桌面版可在 **设置 → 插件 → 添加插件** 中粘贴上述 `.tgz` 下载地址，或选择解压后的本地目录。

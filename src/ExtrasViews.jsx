@@ -67,8 +67,8 @@ function wrapSvgLines(text, maxChars = 22, maxLines = 12) {
 /**
  * Right-dock local style observation panel (neutral, non-punitive, whitelist-aware).
  */
-export function HealthPanel({ content = '', editable = false, whitelist = [], neutral = false, onFixQuotes, onJumpText, onAddWhitelist, onRemoveWhitelist }) {
-  const report = useMemo(() => analyzeProseHealth(content, { whitelist, neutral }), [content, whitelist, neutral])
+export function HealthPanel({ content = '', editable = false, whitelist = [], characterNames = [], neutral = false, onFixQuotes, onJumpText, onAddWhitelist, onRemoveWhitelist }) {
+  const report = useMemo(() => analyzeProseHealth(content, { whitelist, characterNames, neutral }), [content, whitelist, characterNames, neutral])
   return (
     <div className="qibi-health-panel">
       <div className="qibi-health-hero">
@@ -387,9 +387,43 @@ export function ShareCardDialog({ open, onClose, novelTitle = '', chapterTitle =
   )
 }
 
+const ScopeControls = ({ value, onChange, editable }) => (
+  <div className="qibi-scope-row">
+    <label className="qibi-check">
+      <input
+        type="checkbox"
+        checked={Boolean(value?.secret)}
+        disabled={!editable}
+        onChange={e => onChange({ ...value, secret: e.target.checked })}
+      />
+      <span>仅作者私密（不喂给 AI）</span>
+    </label>
+    <label className="qibi-scope-from">
+      <span>生效章号</span>
+      <input
+        className="qibi-input"
+        type="number"
+        min="1"
+        max="9999"
+        disabled={!editable}
+        placeholder="全程"
+        value={value?.fromChapter ?? ''}
+        onChange={e => onChange({ ...value, fromChapter: e.target.value })}
+      />
+    </label>
+  </div>
+)
+
+const ScopeBadges = ({ item }) => (
+  <>
+    {item?.secret ? <span className="qibi-chip secret">私密</span> : null}
+    {Number(item?.fromChapter) > 0 ? <span className="qibi-chip unlock">第{Number(item.fromChapter)}章起</span> : null}
+  </>
+)
+
 /**
- * Unified "书房" (Studio) view: Worldbuilding Codex, Timeline, Character Relationships
- * (with bidirectional call names), Inspiration Snippets, and 12-week Writing Stats.
+ * Unified "书房" (Studio) view: Author Rules, Factions, Map Layout, Codex, Timeline,
+ * Character Relationships (bidirectional call names), Inspiration Snippets, and Stats.
  */
 export function StudioTab({
   novel,
@@ -398,20 +432,24 @@ export function StudioTab({
   extras,
   resolvedGenreProfile,
   editable = false,
+  initialSub = 'rules',
   onSaveExtras,
   onInsertSnippet,
   onJumpChapter,
   onNotify,
 }) {
-  const [sub, setSub] = useState('rules')
+  const [sub, setSub] = useState(initialSub)
   const [rulesDraft, setRulesDraft] = useState(() => String(extras?.authorRules ?? ''))
   const [labelDrafts, setLabelDrafts] = useState(() => ({ ...(extras?.customStateLabels ?? {}) }))
   const [wlInput, setWlInput] = useState('')
   const [codexFilter, setCodexFilter] = useState('')
-  const [codexForm, setCodexForm] = useState({ id: null, category: '设定', title: '', aliases: '', content: '' })
-  const [tlForm, setTlForm] = useState({ dateLabel: '', strand: '', title: '', detail: '', chapterId: '' })
+  const [codexForm, setCodexForm] = useState({ id: null, category: '设定', title: '', aliases: '', content: '', secret: false, fromChapter: '' })
+  const [facForm, setFacForm] = useState({ id: null, name: '', stance: '', leader: '', territory: '', members: '', relations: '', note: '', secret: false, fromChapter: '' })
+  const [locForm, setLocForm] = useState({ id: null, region: '', name: '', direction: '', faction: '', neighbors: '', feature: '', chapterId: '', secret: false, fromChapter: '' })
+  const [tlForm, setTlForm] = useState({ dateLabel: '', strand: '', major: false, title: '', detail: '', chapterId: '', secret: false, fromChapter: '' })
   const [tlStrandFilter, setTlStrandFilter] = useState('')
-  const [relForm, setRelForm] = useState({ fromName: '', toName: '', stage: '', callFromTo: '', callToFrom: '', note: '' })
+  const [tlMajorOnly, setTlMajorOnly] = useState(false)
+  const [relForm, setRelForm] = useState({ fromName: '', toName: '', stage: '', callFromTo: '', callToFrom: '', note: '', secret: false, fromChapter: '' })
   const [snipForm, setSnipForm] = useState({ text: '', tag: '' })
 
   useEffect(() => {
@@ -420,12 +458,24 @@ export function StudioTab({
   }, [novel?.id, extras?.authorRules, extras?.customStateLabels])
 
   const codex = Array.isArray(extras?.codex) ? extras.codex : []
+  const factions = Array.isArray(extras?.factions) ? extras.factions : []
+  const locations = Array.isArray(extras?.locations) ? extras.locations : []
   const timeline = Array.isArray(extras?.timeline) ? extras.timeline : []
   const relationships = Array.isArray(extras?.relationships) ? extras.relationships : []
   const snippets = Array.isArray(extras?.snippets) ? extras.snippets : []
   const styleWhitelist = Array.isArray(extras?.styleWhitelist) ? extras.styleWhitelist : []
   const savedCodexCats = Array.isArray(extras?.codexCategories) ? extras.codexCategories : []
   const writingLog = extras?.writingLog && typeof extras.writingLog === 'object' ? extras.writingLog : {}
+
+  const locationRegions = useMemo(() => {
+    const groups = new Map()
+    for (const loc of locations) {
+      const reg = String(loc.region ?? '').trim() || '未分大区'
+      if (!groups.has(reg)) groups.set(reg, [])
+      groups.get(reg).push(loc)
+    }
+    return [...groups.entries()]
+  }, [locations])
 
   const codexCategories = useMemo(() => {
     const seen = new Set()
@@ -449,8 +499,12 @@ export function StudioTab({
   }, [timeline])
 
   const visibleTimeline = useMemo(
-    () => (tlStrandFilter ? timeline.filter(it => String(it.strand ?? '').trim() === tlStrandFilter) : timeline),
-    [timeline, tlStrandFilter],
+    () => timeline.filter(it => {
+      if (tlMajorOnly && it.major !== true) return false
+      if (tlStrandFilter && String(it.strand ?? '').trim() !== tlStrandFilter) return false
+      return true
+    }),
+    [timeline, tlStrandFilter, tlMajorOnly],
   )
 
   const genreSuggestion = useMemo(
@@ -492,6 +546,11 @@ export function StudioTab({
     )
   }, [codex, codexFilter])
 
+  const normFromChapter = raw => {
+    const n = Number(raw)
+    return Number.isSafeInteger(n) && n > 0 ? n : null
+  }
+
   const saveCodex = () => {
     if (!editable || !codexForm.title.trim()) return
     const category = codexForm.category.trim() || '自由词条'
@@ -501,6 +560,8 @@ export function StudioTab({
       title: codexForm.title.trim(),
       aliases: codexForm.aliases.trim(),
       content: codexForm.content.trim(),
+      secret: Boolean(codexForm.secret),
+      fromChapter: normFromChapter(codexForm.fromChapter),
       updatedAt: new Date().toISOString(),
     }
     const nextList = codexForm.id
@@ -511,7 +572,7 @@ export function StudioTab({
       patch.codexCategories = [...savedCodexCats, category]
     }
     onSaveExtras?.(patch)
-    setCodexForm({ id: null, category, title: '', aliases: '', content: '' })
+    setCodexForm({ id: null, category, title: '', aliases: '', content: '', secret: false, fromChapter: '' })
   }
 
   const addTimeline = () => {
@@ -520,12 +581,57 @@ export function StudioTab({
       id: makeId('tl'),
       dateLabel: tlForm.dateLabel.trim() || '未标注时间',
       strand: tlForm.strand.trim(),
+      major: Boolean(tlForm.major),
       title: tlForm.title.trim(),
       detail: tlForm.detail.trim(),
       chapterId: tlForm.chapterId ? Number(tlForm.chapterId) : null,
+      secret: Boolean(tlForm.secret),
+      fromChapter: normFromChapter(tlForm.fromChapter),
     }
     onSaveExtras?.({ timeline: [...timeline, entry] })
-    setTlForm({ dateLabel: '', strand: tlForm.strand, title: '', detail: '', chapterId: '' })
+    setTlForm({ dateLabel: '', strand: tlForm.strand, major: false, title: '', detail: '', chapterId: '', secret: false, fromChapter: '' })
+  }
+
+  const saveFaction = () => {
+    if (!editable || !facForm.name.trim()) return
+    const entry = {
+      id: facForm.id || makeId('fac'),
+      name: facForm.name.trim(),
+      stance: facForm.stance.trim(),
+      leader: facForm.leader.trim(),
+      territory: facForm.territory.trim(),
+      members: facForm.members.trim(),
+      relations: facForm.relations.trim(),
+      note: facForm.note.trim(),
+      secret: Boolean(facForm.secret),
+      fromChapter: normFromChapter(facForm.fromChapter),
+    }
+    const nextList = facForm.id
+      ? factions.map(it => (it.id === facForm.id ? entry : it))
+      : [entry, ...factions]
+    onSaveExtras?.({ factions: nextList })
+    setFacForm({ id: null, name: '', stance: '', leader: '', territory: '', members: '', relations: '', note: '', secret: false, fromChapter: '' })
+  }
+
+  const saveLocation = () => {
+    if (!editable || !locForm.name.trim()) return
+    const entry = {
+      id: locForm.id || makeId('loc'),
+      region: locForm.region.trim() || '未分大区',
+      name: locForm.name.trim(),
+      direction: locForm.direction.trim(),
+      faction: locForm.faction.trim(),
+      neighbors: locForm.neighbors.trim(),
+      feature: locForm.feature.trim(),
+      chapterId: locForm.chapterId ? Number(locForm.chapterId) : null,
+      secret: Boolean(locForm.secret),
+      fromChapter: normFromChapter(locForm.fromChapter),
+    }
+    const nextList = locForm.id
+      ? locations.map(it => (it.id === locForm.id ? entry : it))
+      : [...locations, entry]
+    onSaveExtras?.({ locations: nextList })
+    setLocForm({ id: null, region: locForm.region, name: '', direction: '', faction: '', neighbors: '', feature: '', chapterId: '', secret: false, fromChapter: '' })
   }
 
   const saveRules = () => {
@@ -557,9 +663,11 @@ export function StudioTab({
       callFromTo: relForm.callFromTo.trim(),
       callToFrom: relForm.callToFrom.trim(),
       note: relForm.note.trim(),
+      secret: Boolean(relForm.secret),
+      fromChapter: normFromChapter(relForm.fromChapter),
     }
     onSaveExtras?.({ relationships: [entry, ...relationships] })
-    setRelForm({ fromName: '', toName: '', stage: '', callFromTo: '', callToFrom: '', note: '' })
+    setRelForm({ fromName: '', toName: '', stage: '', callFromTo: '', callToFrom: '', note: '', secret: false, fromChapter: '' })
   }
 
   const addSnippet = () => {
@@ -628,9 +736,11 @@ export function StudioTab({
       <div className="qibi-studio-tabs" role="tablist" aria-label="书房分区">
         {[
           ['rules', extras?.authorRules?.trim() ? '创作公约 · 已启用' : '创作公约'],
-          ['codex', `设定集 (${codex.length})`],
-          ['timeline', `年表 (${timeline.length})`],
+          ['factions', `势力 (${factions.length})`],
+          ['map', `地图布局 (${locations.length})`],
+          ['timeline', `年表 / 重大事件 (${timeline.length})`],
           ['relationships', `关系网 (${relationships.length})`],
+          ['codex', `设定集 (${codex.length})`],
           ['snippets', `灵感箱 (${snippets.length})`],
           ['stats', '写作统计'],
         ].map(([id, label]) => (
@@ -736,6 +846,138 @@ export function StudioTab({
         </div>
       )}
 
+      {sub === 'factions' && (
+        <div className="qibi-studio-grid">
+          <div className="qibi-card">
+            <h3>{facForm.id ? '编辑势力' : '新增势力 / 阵营'}</h3>
+            <div className="qibi-form-row">
+              <input className="qibi-input" placeholder="势力名称（如：钦天监正历司）" value={facForm.name} disabled={!editable} onChange={e => setFacForm({ ...facForm, name: e.target.value })} />
+              <input className="qibi-input" placeholder="定位 / 目标（如：维稳 / 革新）" value={facForm.stance} disabled={!editable} onChange={e => setFacForm({ ...facForm, stance: e.target.value })} />
+            </div>
+            <div className="qibi-form-row">
+              <input className="qibi-input" list="qibi-char-names" placeholder="首领 / 关键代表" value={facForm.leader} disabled={!editable} onChange={e => setFacForm({ ...facForm, leader: e.target.value })} />
+              <input className="qibi-input" placeholder="核心地盘 / 总部" value={facForm.territory} disabled={!editable} onChange={e => setFacForm({ ...facForm, territory: e.target.value })} />
+            </div>
+            <input className="qibi-input" placeholder="主要成员 / 下属分支（可选）" value={facForm.members} disabled={!editable} onChange={e => setFacForm({ ...facForm, members: e.target.value })} />
+            <input className="qibi-input" placeholder="与其他势力的敌友 / 博弈关系" value={facForm.relations} disabled={!editable} onChange={e => setFacForm({ ...facForm, relations: e.target.value })} />
+            <textarea className="qibi-textarea" rows={3} placeholder="掌握的资源、禁忌、暗线或内部矛盾…" value={facForm.note} disabled={!editable} onChange={e => setFacForm({ ...facForm, note: e.target.value })} />
+            <ScopeControls value={facForm} onChange={setFacForm} editable={editable} />
+            <div className="qibi-row-end">
+              {facForm.id && (
+                <button type="button" className="qibi-btn ghost" onClick={() => setFacForm({ id: null, name: '', stance: '', leader: '', territory: '', members: '', relations: '', note: '', secret: false, fromChapter: '' })}>取消</button>
+              )}
+              <button type="button" className="qibi-btn primary" disabled={!editable || !facForm.name.trim()} onClick={saveFaction}>
+                <IconPlus size={14} /> {facForm.id ? '保存势力' : '加入势力格局'}
+              </button>
+            </div>
+          </div>
+          <div className="qibi-studio-list">
+            {factions.length === 0 ? (
+              <div className="qibi-empty-card">势力格局为空。记录朝堂派系、宗门、商会、组织目标与敌友关系，AI 写正文时会自动带上。</div>
+            ) : factions.map(fac => (
+              <article key={fac.id} className={`qibi-entry-card${fac.secret ? ' secret' : ''}`}>
+                <div className="qibi-entry-head">
+                  <strong>{fac.name}</strong>
+                  {fac.stance ? <span className="qibi-chip">{fac.stance}</span> : null}
+                  <ScopeBadges item={fac} />
+                  {fac.territory ? <span className="qibi-sub">地盘：{fac.territory}</span> : null}
+                  {editable && (
+                    <span className="qibi-entry-actions">
+                      <button type="button" className="qibi-link-btn" onClick={() => onSaveExtras?.({ factions: factions.map(x => (x.id === fac.id ? { ...x, secret: !x.secret } : x)) })}>{fac.secret ? '公开' : '设私密'}</button>
+                      <button type="button" className="qibi-link-btn" onClick={() => setFacForm({ ...fac, fromChapter: fac.fromChapter ?? '' })}>编辑</button>
+                      <button type="button" className="qibi-icon-btn ghost" onClick={() => onSaveExtras?.({ factions: factions.filter(x => x.id !== fac.id) })} aria-label="删除"><IconTrash size={13} /></button>
+                    </span>
+                  )}
+                </div>
+                {(fac.leader || fac.members) && (
+                  <div className="qibi-rel-calls">
+                    {fac.leader ? <span>首领：<b>{fac.leader}</b></span> : null}
+                    {fac.members ? <span>成员：{fac.members}</span> : null}
+                  </div>
+                )}
+                {fac.relations ? <div className="qibi-rel-calls"><span>关系：{fac.relations}</span></div> : null}
+                {fac.note ? <p className="qibi-entry-body">{fac.note}</p> : null}
+              </article>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {sub === 'map' && (
+        <div className="qibi-studio-grid">
+          <div className="qibi-card">
+            <h3>{locForm.id ? '编辑地点' : '新增地图节点 / 区域'}</h3>
+            <div className="qibi-form-row">
+              <input className="qibi-input" list="qibi-map-regions" placeholder="所属大区（如：南洋 / 天京）" value={locForm.region} disabled={!editable} onChange={e => setLocForm({ ...locForm, region: e.target.value })} />
+              <datalist id="qibi-map-regions">
+                {locationRegions.map(([reg]) => <option key={reg} value={reg} />)}
+              </datalist>
+              <input className="qibi-input" placeholder="地点名（如：绝音礁）" value={locForm.name} disabled={!editable} onChange={e => setLocForm({ ...locForm, name: e.target.value })} />
+            </div>
+            <div className="qibi-form-row">
+              <input className="qibi-input" placeholder="方位 / 坐标（如：赤道以南七度）" value={locForm.direction} disabled={!editable} onChange={e => setLocForm({ ...locForm, direction: e.target.value })} />
+              <input className="qibi-input" list="qibi-faction-names" placeholder="控制势力（可选）" value={locForm.faction} disabled={!editable} onChange={e => setLocForm({ ...locForm, faction: e.target.value })} />
+              <datalist id="qibi-faction-names">
+                {factions.map(f => <option key={f.id} value={f.name} />)}
+              </datalist>
+            </div>
+            <input className="qibi-input" placeholder="相邻 / 连通地点（如：天京东港 ⇄ 南陆牧司）" value={locForm.neighbors} disabled={!editable} onChange={e => setLocForm({ ...locForm, neighbors: e.target.value })} />
+            <select className="qibi-select" value={locForm.chapterId} disabled={!editable} onChange={e => setLocForm({ ...locForm, chapterId: e.target.value })}>
+              <option value="">不关联章节</option>
+              {chapters.map((c, idx) => <option key={c.id} value={c.id}>第 {idx + 1} 章 · {c.title}</option>)}
+            </select>
+            <textarea className="qibi-textarea" rows={3} placeholder="地貌气候、交通航时、禁忌规则或隐藏设施…" value={locForm.feature} disabled={!editable} onChange={e => setLocForm({ ...locForm, feature: e.target.value })} />
+            <ScopeControls value={locForm} onChange={setLocForm} editable={editable} />
+            <div className="qibi-row-end">
+              {locForm.id && (
+                <button type="button" className="qibi-btn ghost" onClick={() => setLocForm({ id: null, region: '', name: '', direction: '', faction: '', neighbors: '', feature: '', chapterId: '', secret: false, fromChapter: '' })}>取消</button>
+              )}
+              <button type="button" className="qibi-btn primary" disabled={!editable || !locForm.name.trim()} onClick={saveLocation}>
+                <IconPlus size={14} /> {locForm.id ? '保存地点' : '加入地图布局'}
+              </button>
+            </div>
+          </div>
+          <div className="qibi-studio-list">
+            {locations.length === 0 ? (
+              <div className="qibi-empty-card">地图布局为空。按大区登记地点、方位、控制势力与连通关系，写航程与行军时空间逻辑不会穿帮。</div>
+            ) : (
+              <div className="qibi-map-board">
+                {locationRegions.map(([reg, items]) => (
+                  <section key={reg} className="qibi-map-region">
+                    <h4 className="qibi-map-region-title">{reg} <span className="qibi-sub">({items.length})</span></h4>
+                    <div className="qibi-map-nodes">
+                      {items.map(loc => {
+                        const ch = loc.chapterId ? chapters.find(c => c.id === loc.chapterId) : null
+                        return (
+                          <article key={loc.id} className={`qibi-entry-card qibi-map-node${loc.secret ? ' secret' : ''}`}>
+                            <div className="qibi-entry-head">
+                              <strong>{loc.name}</strong>
+                              {loc.direction ? <span className="qibi-chip">{loc.direction}</span> : null}
+                              {loc.faction ? <span className="qibi-chip strand">{loc.faction}</span> : null}
+                              <ScopeBadges item={loc} />
+                              {editable && (
+                                <span className="qibi-entry-actions">
+                                  <button type="button" className="qibi-link-btn" onClick={() => onSaveExtras?.({ locations: locations.map(x => (x.id === loc.id ? { ...x, secret: !x.secret } : x)) })}>{loc.secret ? '公开' : '设私密'}</button>
+                                  <button type="button" className="qibi-link-btn" onClick={() => setLocForm({ ...loc, chapterId: loc.chapterId ? String(loc.chapterId) : '', fromChapter: loc.fromChapter ?? '' })}>编辑</button>
+                                  <button type="button" className="qibi-icon-btn ghost" onClick={() => onSaveExtras?.({ locations: locations.filter(x => x.id !== loc.id) })} aria-label="删除"><IconTrash size={13} /></button>
+                                </span>
+                              )}
+                            </div>
+                            {loc.neighbors ? <div className="qibi-rel-calls"><span>连通：{loc.neighbors}</span></div> : null}
+                            {loc.feature ? <p className="qibi-entry-body">{loc.feature}</p> : null}
+                            {ch && <button type="button" className="qibi-link-btn" onClick={() => onJumpChapter?.(ch.id)}>跳至《{ch.title}》</button>}
+                          </article>
+                        )
+                      })}
+                    </div>
+                  </section>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {sub === 'codex' && (
         <div className="qibi-studio-grid">
           <div className="qibi-card">
@@ -756,9 +998,10 @@ export function StudioTab({
             </div>
             <input className="qibi-input" placeholder="别名 / 简称（可选）" value={codexForm.aliases} disabled={!editable} onChange={e => setCodexForm({ ...codexForm, aliases: e.target.value })} />
             <textarea className="qibi-textarea" rows={5} placeholder="写下你想记住的细节、气味、禁忌或历史渊源…" value={codexForm.content} disabled={!editable} onChange={e => setCodexForm({ ...codexForm, content: e.target.value })} />
+            <ScopeControls value={codexForm} onChange={setCodexForm} editable={editable} />
             <div className="qibi-row-end">
               {codexForm.id && (
-                <button type="button" className="qibi-btn ghost" onClick={() => setCodexForm({ id: null, category: '设定', title: '', aliases: '', content: '' })}>取消</button>
+                <button type="button" className="qibi-btn ghost" onClick={() => setCodexForm({ id: null, category: '设定', title: '', aliases: '', content: '', secret: false, fromChapter: '' })}>取消</button>
               )}
               <button type="button" className="qibi-btn primary" disabled={!editable || !codexForm.title.trim()} onClick={saveCodex}>
                 <IconPlus size={14} /> {codexForm.id ? '保存修改' : '收入设定集'}
@@ -770,14 +1013,16 @@ export function StudioTab({
             {filteredCodex.length === 0 ? (
               <div className="qibi-empty-card">还没有匹配的词条。把地名、礼仪、器物、势力收在这里，写到后面随时翻查。</div>
             ) : filteredCodex.map(item => (
-              <article key={item.id} className="qibi-entry-card">
+              <article key={item.id} className={`qibi-entry-card${item.secret ? ' secret' : ''}`}>
                 <div className="qibi-entry-head">
                   <span className="qibi-chip">{item.category}</span>
                   <strong>{item.title}</strong>
+                  <ScopeBadges item={item} />
                   {item.aliases ? <span className="qibi-sub">（{item.aliases}）</span> : null}
                   {editable && (
                     <span className="qibi-entry-actions">
-                      <button type="button" className="qibi-link-btn" onClick={() => setCodexForm(item)}>编辑</button>
+                      <button type="button" className="qibi-link-btn" onClick={() => onSaveExtras?.({ codex: codex.map(x => (x.id === item.id ? { ...x, secret: !x.secret } : x)) })}>{item.secret ? '公开' : '设私密'}</button>
+                      <button type="button" className="qibi-link-btn" onClick={() => setCodexForm({ ...item, fromChapter: item.fromChapter ?? '' })}>编辑</button>
                       <button type="button" className="qibi-icon-btn ghost" onClick={() => onSaveExtras?.({ codex: codex.filter(x => x.id !== item.id) })} aria-label="删除"><IconTrash size={13} /></button>
                     </span>
                   )}
@@ -805,34 +1050,56 @@ export function StudioTab({
               {chapters.map((c, idx) => <option key={c.id} value={c.id}>第 {idx + 1} 章 · {c.title}</option>)}
             </select>
             <input className="qibi-input" placeholder="发生了什么（简短标题）" value={tlForm.title} disabled={!editable} onChange={e => setTlForm({ ...tlForm, title: e.target.value })} />
+            <label className="qibi-check">
+              <input type="checkbox" checked={Boolean(tlForm.major)} disabled={!editable} onChange={e => setTlForm({ ...tlForm, major: e.target.checked })} />
+              <span>标记为「重大事件」（AI 上下文中始终优先保留，不会被后续节点挤掉）</span>
+            </label>
             <textarea className="qibi-textarea" rows={4} placeholder="补充细节、因果、平行线交叉点或不可靠叙述提示…" value={tlForm.detail} disabled={!editable} onChange={e => setTlForm({ ...tlForm, detail: e.target.value })} />
+            <ScopeControls value={tlForm} onChange={setTlForm} editable={editable} />
             <div className="qibi-row-end">
               <button type="button" className="qibi-btn primary" disabled={!editable || !tlForm.title.trim()} onClick={addTimeline}><IconPlus size={14} /> 加入年表</button>
             </div>
           </div>
           <div className="qibi-studio-list">
-            {timelineStrands.length > 0 && (
+            {(timelineStrands.length > 0 || timeline.some(t => t.major)) && (
               <div className="qibi-mood-chips">
-                <button type="button" className={`qibi-chip-btn${!tlStrandFilter ? ' on' : ''}`} onClick={() => setTlStrandFilter('')}>全部支线</button>
+                <button type="button" className={`qibi-chip-btn${!tlStrandFilter && !tlMajorOnly ? ' on' : ''}`} onClick={() => { setTlStrandFilter(''); setTlMajorOnly(false) }}>全部</button>
+                <button type="button" className={`qibi-chip-btn${tlMajorOnly ? ' on' : ''}`} onClick={() => setTlMajorOnly(v => !v)}>仅看重大事件</button>
                 {timelineStrands.map(s => (
                   <button key={s} type="button" className={`qibi-chip-btn${tlStrandFilter === s ? ' on' : ''}`} onClick={() => setTlStrandFilter(s)}>{s}</button>
                 ))}
               </div>
             )}
             {visibleTimeline.length === 0 ? (
-              <div className="qibi-empty-card">年表为空。支持按「支线 / 维度」记录非线性、倒叙或多宇宙节点。</div>
+              <div className="qibi-empty-card">年表为空。支持按「重大事件」与「支线 / 维度」记录关键转折、倒叙或多宇宙节点。</div>
             ) : (
               <ol className="qibi-timeline">
                 {visibleTimeline.map(item => {
                   const ch = item.chapterId ? chapters.find(c => c.id === item.chapterId) : null
                   return (
                     <li key={item.id} className="qibi-timeline-item">
-                      <span className="qibi-timeline-dot" aria-hidden="true" />
-                      <div className="qibi-entry-card">
+                      <span className={`qibi-timeline-dot${item.major ? ' major' : ''}`} aria-hidden="true" />
+                      <div className={`qibi-entry-card${item.major ? ' major' : ''}${item.secret ? ' secret' : ''}`}>
                         <div className="qibi-entry-head">
+                          {item.major ? <span className="qibi-chip major">重大事件</span> : null}
                           {item.strand ? <span className="qibi-chip strand">{item.strand}</span> : null}
+                          <ScopeBadges item={item} />
                           <span className="qibi-chip">{item.dateLabel}</span>
                           <strong>{item.title}</strong>
+                          {editable && (
+                            <button
+                              type="button"
+                              className="qibi-link-btn"
+                              onClick={() => onSaveExtras?.({ timeline: timeline.map(x => (x.id === item.id ? { ...x, secret: !x.secret } : x)) })}
+                            >{item.secret ? '公开' : '设私密'}</button>
+                          )}
+                          {editable && (
+                            <button
+                              type="button"
+                              className="qibi-link-btn"
+                              onClick={() => onSaveExtras?.({ timeline: timeline.map(x => (x.id === item.id ? { ...x, major: !x.major } : x)) })}
+                            >{item.major ? '取消重大' : '标为重大'}</button>
+                          )}
                           {ch && (
                             <button type="button" className="qibi-link-btn" onClick={() => onJumpChapter?.(ch.id)}>
                               跳至《{ch.title}》
@@ -870,6 +1137,7 @@ export function StudioTab({
               <input className="qibi-input" placeholder="B 怎么称呼 A（如：阿昭 / 丫头）" value={relForm.callToFrom} disabled={!editable} onChange={e => setRelForm({ ...relForm, callToFrom: e.target.value })} />
             </div>
             <textarea className="qibi-textarea" rows={3} placeholder="张力来源、秘密或称呼改变的节点…" value={relForm.note} disabled={!editable} onChange={e => setRelForm({ ...relForm, note: e.target.value })} />
+            <ScopeControls value={relForm} onChange={setRelForm} editable={editable} />
             <div className="qibi-row-end">
               <button type="button" className="qibi-btn primary" disabled={!editable || !relForm.fromName.trim() || !relForm.toName.trim()} onClick={addRelationship}><IconPlus size={14} /> 记录关系</button>
             </div>
@@ -878,14 +1146,18 @@ export function StudioTab({
             {relationships.length === 0 ? (
               <div className="qibi-empty-card">还没有关系卡片。写群像或感情线时，把彼此怎么称呼记在这里，对话永远不会喊错。</div>
             ) : relationships.map(rel => (
-              <article key={rel.id} className="qibi-entry-card qibi-rel-card">
+              <article key={rel.id} className={`qibi-entry-card qibi-rel-card${rel.secret ? ' secret' : ''}`}>
                 <div className="qibi-entry-head">
                   <strong>{rel.fromName}</strong>
                   <span className="qibi-rel-arrow">⇄</span>
                   <strong>{rel.toName}</strong>
                   {rel.stage ? <span className="qibi-chip">{rel.stage}</span> : null}
+                  <ScopeBadges item={rel} />
                   {editable && (
-                    <button type="button" className="qibi-icon-btn ghost" onClick={() => onSaveExtras?.({ relationships: relationships.filter(x => x.id !== rel.id) })} aria-label="删除"><IconTrash size={13} /></button>
+                    <span className="qibi-entry-actions">
+                      <button type="button" className="qibi-link-btn" onClick={() => onSaveExtras?.({ relationships: relationships.map(x => (x.id === rel.id ? { ...x, secret: !x.secret } : x)) })}>{rel.secret ? '公开' : '设私密'}</button>
+                      <button type="button" className="qibi-icon-btn ghost" onClick={() => onSaveExtras?.({ relationships: relationships.filter(x => x.id !== rel.id) })} aria-label="删除"><IconTrash size={13} /></button>
+                    </span>
                   )}
                 </div>
                 {(rel.callFromTo || rel.callToFrom) && (

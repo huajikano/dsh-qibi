@@ -97,6 +97,12 @@ export function analyzeProseHealth(text, options = {}) {
       .map(item => String(item ?? '').trim())
       .filter(Boolean),
   )
+  const characterPrefixes = new Set(
+    (Array.isArray(options?.characterNames) ? options.characterNames : [])
+      .map(item => String(item ?? '').trim())
+      .filter(name => name.length >= 2)
+      .map(name => name.slice(0, 2)),
+  )
   const neutral = options?.neutral === true
   if (!trimmed) {
     return {
@@ -108,6 +114,7 @@ export function analyzeProseHealth(text, options = {}) {
       deHints: [],
       punctuation: { bangs: 0, ellipses: 0, dashes: 0, straightQuotes: 0 },
       repeatedOpeners: [],
+      characterOpeners: [],
       score: neutral ? null : 100,
     }
   }
@@ -165,16 +172,26 @@ export function analyzeProseHealth(text, options = {}) {
     ? Math.round(sentences.reduce((sum, s) => sum + s.replace(/\s+/g, '').length, 0) / sentences.length)
     : 0
 
-  // Repeated paragraph openers (first 2 non-space chars, skipping whitelisted)
+  // Repeated paragraph openers (first 2 non-space chars, skipping whitelisted & character names)
   const openerCounts = new Map()
+  const charOpenerCounts = new Map()
   for (const para of raw.split(/\r?\n+/)) {
     const p = para.trim()
     if (p.length < 6) continue
     const head = p.slice(0, 2)
     if (whitelist.has(head)) continue
+    if (characterPrefixes.has(head)) {
+      charOpenerCounts.set(head, (charOpenerCounts.get(head) ?? 0) + 1)
+      continue
+    }
     openerCounts.set(head, (openerCounts.get(head) ?? 0) + 1)
   }
   const repeatedOpeners = [...openerCounts.entries()]
+    .filter(([, count]) => count >= 3)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([opener, count]) => ({ opener, count }))
+  const characterOpeners = [...charOpenerCounts.entries()]
     .filter(([, count]) => count >= 3)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 6)
@@ -200,6 +217,7 @@ export function analyzeProseHealth(text, options = {}) {
     deHints,
     punctuation: { bangs, ellipses, dashes, straightQuotes },
     repeatedOpeners,
+    characterOpeners,
     score,
   }
 }

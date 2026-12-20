@@ -1273,4 +1273,18 @@ export const STYLES = `
 .qibi-health-ignore { border: 0; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; font-size: 12px; padding: 1px 6px 1px 2px; line-height: 1.2; }
 .qibi-health-ignore:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); }
 .qibi-chip.strand { border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-brand-primary); }
+.qibi-chip.major { border-color: var(--dsw-alias-state-warn-primary); color: var(--dsw-alias-state-warn-primary); font-weight: 600; }
+.qibi-entry-card.major { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 55%, var(--dsw-alias-border-l1)); }
+.qibi-timeline-dot.major { background: var(--dsw-alias-state-warn-primary); transform: scale(1.2); }
+.qibi-map-board { display: flex; flex-direction: column; gap: 14px; }
+.qibi-map-region { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 10px; border: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-base); }
+.qibi-map-region-title { margin: 0; font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+.qibi-map-nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+.qibi-map-node { margin: 0; display: flex; flex-direction: column; gap: 6px; }
+.qibi-scope-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-top: 4px; border-top: 1px dashed var(--dsw-alias-border-l1); font-size: 12px; }
+.qibi-scope-from { display: inline-flex; align-items: center; gap: 6px; color: var(--dsw-alias-label-secondary); }
+.qibi-scope-from .qibi-input { width: 72px; height: 26px; padding: 2px 6px; }
+.qibi-chip.secret { border-color: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-state-error-primary); }
+.qibi-chip.unlock { border-color: var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); }
+.qibi-entry-card.secret { border-style: dashed; opacity: .88; }
 `

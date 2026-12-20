@@ -2302,7 +2302,7 @@ function SearchTab({ call, novelId, writable, active, notify, onOpenChapter, t }
       {result && (
         <>
           <div className="qibi-section-title">{t('searchKeyword')}</div>
-          {result.chapters.length === 0 && result.characters.length === 0 && <div className="qibi-sub">{t('searchEmpty')}</div>}
+          {result.chapters.length === 0 && result.characters.length === 0 && (!Array.isArray(result.studio) || result.studio.length === 0) && <div className="qibi-sub">{t('searchEmpty')}</div>}
           {result.chapters.map(hit => (
             <button type="button" className="qibi-result" key={`c${hit.id}`} onClick={() => onOpenChapter(hit.novelId, hit.id)}>
               <strong>{highlightText(hit.title, query)}</strong>
@@ -2314,6 +2314,13 @@ function SearchTab({ call, novelId, writable, active, notify, onOpenChapter, t }
             <div className="qibi-result" key={`p${hit.id}`}>
               <strong>{highlightText(hit.name, query)}{hit.role ? ` · ${hit.role}` : ''}</strong>
               <span className="qibi-snippet">{highlightText(hit.background, query)}</span>
+            </div>
+          ))}
+          {Array.isArray(result.studio) && result.studio.map((hit, idx) => (
+            <div className="qibi-result" key={`st${idx}`}>
+              <strong>{highlightText(hit.title, query)}</strong>
+              <span className="qibi-sub">{hit.kind}</span>
+              <span className="qibi-snippet">{highlightText(hit.snippet, query)}</span>
             </div>
           ))}
         </>
@@ -5229,6 +5236,11 @@ function Workbench({ call, t, appearance }) {
                           content={draft}
                           editable={editable}
                           whitelist={extras?.styleWhitelist ?? []}
+                          characterNames={[
+                            ...characters.flatMap(c => [c.name, ...String(c.alias ?? '').split(/[,，、;；\s]+/)].filter(Boolean)),
+                            ...(Array.isArray(extras?.relationships) ? extras.relationships.flatMap(r => [r.fromName, r.toName].filter(Boolean)) : []),
+                            ...(Array.isArray(extras?.factions) ? extras.factions.map(f => f.leader).filter(Boolean) : []),
+                          ]}
                           neutral={resolvedGenreProfile.id === 'freeform'}
                           onFixQuotes={convertQuotesAction}
                           onAddWhitelist={word => {
